@@ -1,8 +1,8 @@
---[[ Mr. Meeseeks Box AI | Delta Executor (Roblox)
+--[[ Mr. Meeseeks Box AI v3 | Delta Executor (Roblox)
   Коробка: 14137937608   Мисикс: 373364129
-  Нажми на коробку -> Мисикс появляется -> скажи задание в чате обычными словами.
-  ИИ понимает задание. Невозможное -> "слишком сложно, попроси другое".
-  45 сек без команды -> исчезает. Перезарядка 3 сек. ]]
+  Левой рукой тапаешь по коробке -> Мисикс выпрыгивает из голубого облака.
+  Пиши ему в чат что хочешь: задания, болтовня, игры. ИИ помнит разговор.
+  45 сек тишины -> исчезает. Перезарядка 3 сек. ]]
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -16,7 +16,7 @@ local lp = Players.LocalPlayer
 local CFG = {
 	BOX_ID = 14137937608,
 	MEESEEKS_ID = 373364129,
-	LIFETIME = 45,   -- сек ждать команду
+	LIFETIME = 45,   -- сек тишины до исчезновения
 	COOLDOWN = 3,    -- сек перезарядка
 	FOLLOW_TIME = 20,
 	WALK_SPEED = 16,
@@ -24,14 +24,21 @@ local CFG = {
 
 	AI = {
 		ENABLED = true,
-		-- Бесплатно, без ключа (лимит ~1 запрос / 45 сек на IP, 100 в день):
-		URL = "https://text.pollinations.ai/openai",
-		KEY = "",       -- свой ключ (необязательно)
-		MODEL = "",     -- пусто = модель по умолчанию
-		TIMEOUT = 25,
-		-- Пример с OpenAI:
-		-- URL = "https://api.openai.com/v1/chat/completions", KEY = "sk-...", MODEL = "gpt-4o-mini",
+		TIMEOUT = 30,     -- сек на весь запрос (все сервисы)
+		HISTORY = 14,     -- сколько реплик помнит
+		-- Свой сервис (будет первым). Пример OpenAI-совместимого:
+		URL = "",         -- напр. "https://api.openai.com/v1/chat/completions"
+		KEY = "",         -- напр. "sk-..."
+		MODEL = "",       -- напр. "gpt-4o-mini"
 	},
+}
+
+-- бесплатные сервисы пробуются по очереди
+local PROVIDERS = {
+	{name = "Kilo", url = "https://ai-gateway.kilo.ai/api/v1/chat/completions", model = "kilo-auto/free"},
+	{name = "OVH", url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model = "gpt-oss-120b"},
+	{name = "Pollinations", url = "https://text.pollinations.ai/openai"},
+	{name = "LLM7", url = "https://api.llm7.io/v1/chat/completions", model = "gpt-4.1-nano-2025-04-14", key = "unused"},
 }
 
 -- ===== очистка старой версии =====
@@ -55,13 +62,15 @@ local st = {
 	session = 0,
 	start = 0,
 	cdEnd = 0,
-	cmd = nil,
+	cmd = nil,         -- сообщение, пока ждём
+	queued = nil,      -- сообщение, пришедшее пока он занят
 	lastMsg = "", lastMsgT = 0,
 	model = nil,
-	half = 3,
-	half0 = 3,
-	heading = 0,
-	warnedAI = false,
+	half = 3, half0 = 3,
+	baseScale = 1,
+	heading = 0, pitch = 0, roll = 0,
+	history = {},
+	riddle = nil,
 }
 
 -- ===== утилиты =====
@@ -101,6 +110,18 @@ local function getChar()
 	local hrp = c and c:FindFirstChild("HumanoidRootPart")
 	local hum = c and c:FindFirstChildOfClass("Humanoid")
 	return c, hrp, hum
+end
+
+local function alive(my)
+	return st.session == my and st.model ~= nil and st.model.Parent ~= nil
+end
+-- "можно продолжать действие" (не прервали новым сообщением)
+local function ok(my)
+	return alive(my) and st.queued == nil
+end
+local function nap(sec, my)
+	local t0 = tick()
+	while ok(my) and tick() - t0 < sec do task.wait(0.05) end
 end
 
 -- ===== GUI (таймеры) =====
@@ -154,7 +175,7 @@ local function refreshGui()
 	if st.phase == "waiting" then
 		local left = math.max(0, CFG.LIFETIME - (now - st.start))
 		frame.Visible = true
-		label.Text = string.format("Мисикс ждёт задание: %dс", math.ceil(left))
+		label.Text = string.format("Мисикс слушает тебя: %dс", math.ceil(left))
 		barFill.Size = UDim2.fromScale(left / CFG.LIFETIME, 1)
 		barFill.BackgroundColor3 = Color3.fromRGB(45, 184, 245)
 	elseif st.phase == "working" then
@@ -164,7 +185,7 @@ local function refreshGui()
 		barFill.BackgroundColor3 = Color3.fromRGB(80, 220, 120)
 	elseif st.phase == "anim" then
 		frame.Visible = true
-		label.Text = "Открываем коробку..."
+		label.Text = "Нажимаем на кнопку..."
 		barFill.Size = UDim2.fromScale(1, 1)
 	elseif now < st.cdEnd then
 		local left = st.cdEnd - now
@@ -178,10 +199,65 @@ local function refreshGui()
 end
 track(RunService.RenderStepped:Connect(refreshGui))
 
--- ===== эффекты =====
-local BLUE = Color3.fromRGB(45, 184, 245)
+-- ===== МУЛЬТЯШНЫЕ ЭФФЕКТЫ =====
+local PALETTE = {
+	Color3.fromRGB(240, 252, 255), Color3.fromRGB(170, 230, 255), Color3.fromRGB(100, 205, 255),
+	Color3.fromRGB(45, 175, 245), Color3.fromRGB(25, 140, 225),
+}
 
-local function poof(pos)
+local function tw(p, t, props, style, dir)
+	TweenService:Create(p, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props):Play()
+end
+
+-- один мультяшный клубок: надувается с "пружиной", потом сдувается и улетает вверх
+local function cartoonPuff(center, i, n, k)
+	local ang = (i / n) * math.pi * 2 + math.random() * 0.7
+	local dir = Vector3.new(math.cos(ang), 0.15 + math.random() * 0.55, math.sin(ang)).Unit
+	local size = (3 + math.random() * 3.5) * k
+	local dur = 0.75 + math.random() * 0.4
+	local b = Instance.new("Part")
+	b.Shape = Enum.PartType.Ball
+	b.Material = (math.random() < 0.3) and Enum.Material.Neon or Enum.Material.SmoothPlastic
+	b.Color = PALETTE[math.random(#PALETTE)]
+	b.Anchored, b.CanCollide, b.CanTouch, b.CanQuery, b.CastShadow = true, false, false, false, false
+	b.Size = Vector3.one * 0.3
+	b.Position = center
+	b.Parent = workspace
+	local mid = center + dir * (size * 1.1 + math.random() * 3 * k)
+	tw(b, dur * 0.4, {Size = Vector3.one * size, Position = mid}, Enum.EasingStyle.Back)
+	task.delay(dur * 0.4, function()
+		if b.Parent then
+			tw(b, dur * 0.6, {Size = Vector3.one * 0.1, Position = mid + Vector3.new(0, 2.5 * k, 0) + dir * 2, Transparency = 1},
+				Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		end
+	end)
+	Debris:AddItem(b, dur + 0.4)
+end
+
+local function ring(pos, k, delay)
+	task.delay(delay or 0, function()
+		local r = Instance.new("Part")
+		r.Shape = Enum.PartType.Cylinder
+		r.Material = Enum.Material.Neon
+		r.Color = Color3.fromRGB(120, 225, 255)
+		r.Anchored, r.CanCollide, r.CanTouch, r.CanQuery, r.CastShadow = true, false, false, false, false
+		r.Size = Vector3.new(0.4, 2, 2)
+		r.CFrame = CFrame.new(pos) * CFrame.Angles(0, 0, math.pi / 2)
+		r.Transparency = 0.1
+		r.Parent = workspace
+		tw(r, 0.6, {Size = Vector3.new(0.4, 26 * k, 26 * k), Transparency = 1})
+		Debris:AddItem(r, 0.8)
+	end)
+end
+
+-- k = размер эффекта (1 большой, 0.25 маленькая искра)
+local function poof(pos, k)
+	k = k or 1
+	local n = math.floor(6 + 14 * k)
+	for i = 1, n do cartoonPuff(pos, i, n, k) end
+	ring(pos - Vector3.new(0, 1.5 * k, 0), k, 0)
+	if k > 0.6 then ring(pos - Vector3.new(0, 1.5, 0), k * 0.7, 0.1) end
+
 	local p = Instance.new("Part")
 	p.Anchored, p.CanCollide, p.CanTouch, p.CanQuery = true, false, false, false
 	p.Transparency = 1
@@ -189,33 +265,43 @@ local function poof(pos)
 	p.Position = pos
 	p.Parent = workspace
 
+	-- звёздочки
 	local pe = Instance.new("ParticleEmitter")
-	pe.Color = ColorSequence.new(Color3.fromRGB(200, 240, 255), BLUE)
-	pe.Texture = "rbxasset://textures/particles/smoke_main.dga"
-	pe.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 3), NumberSequenceKeypoint.new(1, 9)})
-	pe.Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.15), NumberSequenceKeypoint.new(1, 1)})
-	pe.Lifetime = NumberRange.new(0.8, 1.4)
-	pe.Speed = NumberRange.new(8, 22)
+	pe.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(110, 215, 255))
+	pe.Texture = "rbxasset://textures/particles/sparkles_main.dga"
+	pe.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 2.2 * k), NumberSequenceKeypoint.new(1, 0)})
+	pe.Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1)})
+	pe.Lifetime = NumberRange.new(0.6, 1.1)
+	pe.Speed = NumberRange.new(15 * k, 38 * k)
 	pe.SpreadAngle = Vector2.new(180, 180)
-	pe.LightEmission = 0.7
+	pe.LightEmission = 1
 	pe.Rate = 0
 	pe.Parent = p
-	pe:Emit(70)
+	pe:Emit(math.floor(10 + 24 * k))
 
-	local ball = Instance.new("Part")
-	ball.Shape = Enum.PartType.Ball
-	ball.Material = Enum.Material.Neon
-	ball.Color = BLUE
-	ball.Anchored, ball.CanCollide, ball.CanTouch, ball.CanQuery = true, false, false, false
-	ball.Transparency = 0.3
-	ball.Size = Vector3.new(2, 2, 2)
-	ball.Position = pos
-	ball.Parent = workspace
-	TweenService:Create(ball, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-		{Size = Vector3.new(13, 13, 13), Transparency = 1}):Play()
+	-- мягкая дымка
+	local sm = Instance.new("ParticleEmitter")
+	sm.Color = ColorSequence.new(Color3.fromRGB(215, 245, 255), Color3.fromRGB(60, 185, 250))
+	sm.Texture = "rbxasset://textures/particles/smoke_main.dga"
+	sm.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 3 * k), NumberSequenceKeypoint.new(1, 9 * k)})
+	sm.Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.2), NumberSequenceKeypoint.new(1, 1)})
+	sm.Lifetime = NumberRange.new(0.7, 1.2)
+	sm.Speed = NumberRange.new(6 * k, 18 * k)
+	sm.SpreadAngle = Vector2.new(180, 180)
+	sm.LightEmission = 0.5
+	sm.Rate = 0
+	sm.Parent = p
+	sm:Emit(math.floor(8 + 22 * k))
+
+	-- вспышка
+	local light = Instance.new("PointLight")
+	light.Color = Color3.fromRGB(90, 200, 255)
+	light.Range = 24 * k
+	light.Brightness = 6
+	light.Parent = p
+	tw(light, 0.6, {Brightness = 0})
 
 	Debris:AddItem(p, 2.5)
-	Debris:AddItem(ball, 1)
 end
 
 local function say(model, text, dur)
@@ -224,12 +310,14 @@ local function say(model, text, dur)
 	if not head then return end
 	local old = head:FindFirstChild("MSBubble")
 	if old then old:Destroy() end
+	local len = utf8.len(text) or #text
+	local lines = math.clamp(math.ceil(len / 34), 1, 6)
 	local bb = Instance.new("BillboardGui")
 	bb.Name = "MSBubble"
 	bb.Adornee = head
 	bb.AlwaysOnTop = true
-	bb.Size = UDim2.fromOffset(280, 60)
-	bb.StudsOffset = Vector3.new(0, 3.2, 0)
+	bb.Size = UDim2.fromOffset(300, 22 + lines * 20)
+	bb.StudsOffset = Vector3.new(0, 3.2 + lines * 0.3, 0)
 	bb.Parent = head
 	local t = Instance.new("TextLabel")
 	t.Size = UDim2.fromScale(1, 1)
@@ -241,38 +329,59 @@ local function say(model, text, dur)
 	t.Text = text
 	t.Parent = bb
 	Instance.new("UICorner", t).CornerRadius = UDim.new(0, 12)
-	Instance.new("UIPadding", t).PaddingLeft = UDim.new(0, 6)
+	local pad = Instance.new("UIPadding", t)
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+	local s = Instance.new("UIStroke", t)
+	s.Color = Color3.fromRGB(45, 175, 245)
+	s.Thickness = 2
 	task.delay(dur or 4, function() if bb then bb:Destroy() end end)
 end
 
--- ===== анимация руки (нажатие на коробку) =====
+-- ===== анимация: ЛЕВАЯ рука тапает по коробке (коробка в правой) =====
 local function pressAnimation(onPress)
 	local char = getChar()
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local motor, rot
+	local motor, pose
 	if hum and hum.RigType == Enum.HumanoidRigType.R15 then
-		local arm = char:FindFirstChild("RightUpperArm")
-		motor = arm and arm:FindFirstChild("RightShoulder")
-		rot = function(a) return CFrame.Angles(a, 0, 0) end
+		local arm = char:FindFirstChild("LeftUpperArm")
+		motor = arm and arm:FindFirstChild("LeftShoulder")
+		pose = function(a) return CFrame.Angles(0, math.rad(-32), 0) * CFrame.Angles(a, 0, 0) end
 	elseif char then
 		local torso = char:FindFirstChild("Torso")
-		motor = torso and torso:FindFirstChild("Right Shoulder")
-		rot = function(a) return CFrame.Angles(0, 0, a) end
+		motor = torso and torso:FindFirstChild("Left Shoulder")
+		pose = function(a) return CFrame.Angles(0, math.rad(-32), 0) * CFrame.Angles(0, 0, -a) end
 	end
+
+	local tool = char and char:FindFirstChild("Meeseeks Box")
+	local handle = tool and tool:FindFirstChild("Handle")
+	local function spark(big)
+		if handle then
+			poof(handle.Position + Vector3.new(0, 0.6, 0), big and 0.45 or 0.2)
+		end
+	end
+
 	if not motor then
-		task.wait(0.5) onPress() task.wait(0.4) return
+		task.wait(0.4) spark(false) task.wait(0.2) spark(false) task.wait(0.2) spark(true) onPress() task.wait(0.4)
+		return
 	end
+
 	local orig = motor.C0
-	local function to(deg, t)
-		local tw = TweenService:Create(motor, TweenInfo.new(t, Enum.EasingStyle.Quad), {C0 = orig * rot(math.rad(deg))})
-		tw:Play() tw.Completed:Wait()
+	local function to(deg, t, style)
+		local tween = TweenService:Create(motor, TweenInfo.new(t, style or Enum.EasingStyle.Quad), {C0 = orig * pose(math.rad(deg))})
+		tween:Play() tween.Completed:Wait()
 	end
-	to(75, 0.25)
-	to(52, 0.12) to(75, 0.12)   -- нажатие 1
-	to(52, 0.12)                -- нажатие 2 (кнопка)
+
+	to(88, 0.3, Enum.EasingStyle.Back)        -- рука тянется к коробке
+	for _ = 1, 2 do                            -- два лёгких тапа
+		to(70, 0.09) spark(false)
+		to(88, 0.09)
+	end
+	to(62, 0.1)                                -- третий, сильный тап по кнопке
+	spark(true)
 	onPress()
-	to(75, 0.12)
-	to(0, 0.25)
+	task.wait(0.08)
+	to(88, 0.12)
+	to(0, 0.28)
 	motor.C0 = orig
 end
 
@@ -292,7 +401,7 @@ local function buildMeeseeks()
 		m = Instance.new("Model")
 		local function part(n, size, pos)
 			local p = Instance.new("Part")
-			p.Name, p.Size, p.Color, p.Material = n, size, BLUE, Enum.Material.SmoothPlastic
+			p.Name, p.Size, p.Color, p.Material = n, size, PALETTE[4], Enum.Material.SmoothPlastic
 			p.CFrame = CFrame.new(pos)
 			p.Parent = m
 			return p
@@ -316,10 +425,6 @@ local function buildMeeseeks()
 end
 
 -- ===== движение Мисикса =====
-local function alive(my)
-	return st.session == my and st.model and st.model.Parent ~= nil
-end
-
 local function ground(pos)
 	local rp = RaycastParams.new()
 	rp.FilterType = Enum.RaycastFilterType.Exclude
@@ -329,51 +434,105 @@ local function ground(pos)
 end
 
 local function place(pos, yOff)
+	if not st.model then return end
 	local y = ground(pos) + st.half + (yOff or 0)
-	st.model:PivotTo(CFrame.new(pos.X, y, pos.Z) * CFrame.Angles(0, st.heading + CFG.MODEL_YAW, 0))
+	st.model:PivotTo(CFrame.new(pos.X, y, pos.Z)
+		* CFrame.Angles(0, st.heading + CFG.MODEL_YAW, 0)
+		* CFrame.Angles(st.pitch, 0, st.roll))
 end
 
+local function curPos() return st.model:GetPivot().Position end
+
 local function faceTo(target)
-	local cur = st.model:GetPivot().Position
-	local d = target - cur
+	local d = target - curPos()
 	st.heading = math.atan2(-d.X, -d.Z)
 end
 
-local function walkTo(getTarget, stopDist, maxT, my)
+local function setScale(k)
+	k = math.max(k, 0.03)
+	pcall(function() st.model:ScaleTo(k) end)
+	st.half = st.half0 * k
+end
+
+local function easeOutBack(x)
+	local c1 = 1.70158
+	local c3 = c1 + 1
+	return 1 + c3 * (x - 1) ^ 3 + c1 * (x - 1) ^ 2
+end
+
+-- появление: выпрыгивает с "пружиной" и вращением
+local function popIn()
+	local t0, dur = tick(), 0.5
+	local h0 = st.heading
+	while st.model and tick() - t0 < dur do
+		RunService.Heartbeat:Wait()
+		if not st.model then return end
+		local a = math.min((tick() - t0) / dur, 1)
+		setScale(easeOutBack(a) * st.baseScale)
+		st.heading = h0 + (1 - a) * math.pi * 3
+		place(curPos(), math.sin(a * math.pi) * 2)
+	end
+	if st.model then
+		st.heading = h0
+		setScale(st.baseScale)
+		place(curPos(), 0)
+	end
+end
+
+-- исчезновение: раздувается, крутится и схлопывается
+local function popOut()
+	if not st.model then return end
+	local t0, dur = tick(), 0.4
+	local h0 = st.heading
+	while tick() - t0 < dur do
+		RunService.Heartbeat:Wait()
+		local a = math.min((tick() - t0) / dur, 1)
+		setScale(st.baseScale * (1 + 0.25 * math.sin(a * math.pi)) * (1 - a * a))
+		st.heading = h0 + a * math.pi * 5
+		place(curPos(), a * 2.5)
+	end
+end
+
+local function walkTo(getTarget, stopDist, maxT, my, speedMul)
 	local t0, bob = tick(), 0
-	while alive(my) and tick() - t0 < maxT do
+	local speed = CFG.WALK_SPEED * (speedMul or 1)
+	while ok(my) and tick() - t0 < maxT do
 		local dt = RunService.Heartbeat:Wait()
 		local tgt = getTarget()
 		if not tgt then return false end
-		local cur = st.model:GetPivot().Position
+		local cur = curPos()
 		local d = Vector3.new(tgt.X - cur.X, 0, tgt.Z - cur.Z)
 		if d.Magnitude <= stopDist then return true end
 		st.heading = math.atan2(-d.X, -d.Z)
-		bob += dt * 14
-		local step = math.min(CFG.WALK_SPEED * dt, d.Magnitude - stopDist)
+		bob += dt * 14 * (speedMul or 1)
+		local step = math.min(speed * dt, d.Magnitude - stopDist)
 		place(cur + d.Unit * step, math.abs(math.sin(bob)) * 0.6)
 	end
 	return false
 end
 
-local function hop(my, h, dur)
+local function loopFor(dur, my, fn)
 	local t0 = tick()
-	while alive(my) and tick() - t0 < dur do
+	while ok(my) and tick() - t0 < dur do
 		RunService.Heartbeat:Wait()
-		local a = (tick() - t0) / dur
-		place(st.model:GetPivot().Position, math.sin(a * math.pi) * h)
+		fn((tick() - t0) / dur)
 	end
-	if alive(my) then place(st.model:GetPivot().Position, 0) end
+	if st.model then
+		st.pitch, st.roll = 0, 0
+		place(curPos(), 0)
+	end
+end
+
+local function hop(my, h, dur)
+	loopFor(dur, my, function(a) place(curPos(), math.sin(a * math.pi) * h) end)
 end
 
 local function spin(my, turns, dur, bounce)
-	local t0, h0 = tick(), st.heading
-	while alive(my) and tick() - t0 < dur do
-		RunService.Heartbeat:Wait()
-		local a = (tick() - t0) / dur
+	local h0 = st.heading
+	loopFor(dur, my, function(a)
 		st.heading = h0 + a * turns * math.pi * 2
-		place(st.model:GetPivot().Position, bounce and math.abs(math.sin(a * math.pi * 6)) * 1.5 or 0)
-	end
+		place(curPos(), bounce and math.abs(math.sin(a * math.pi * 6)) * 1.5 or 0)
+	end)
 end
 
 local function findPlayer(name)
@@ -387,7 +546,7 @@ local function findPlayer(name)
 	end
 end
 
--- ===== выполнение одного шага (действия от ИИ) =====
+-- ===== выполнение одного шага (действия) =====
 local function doStep(s, my)
 	local m = st.model
 	local _, hrp = getChar()
@@ -396,19 +555,19 @@ local function doStep(s, my)
 
 	if a == "follow" then
 		walkTo(function() return hrp.Position end, 6, num(s.t, CFG.FOLLOW_TIME, 3, 60), my)
-		if alive(my) then faceTo(hrp.Position) end
+		if ok(my) then faceTo(hrp.Position) end
 	elseif a == "come" then
 		walkTo(function() return hrp.Position end, 5, 20, my)
-		if alive(my) then faceTo(hrp.Position) end
+		if ok(my) then faceTo(hrp.Position) end
 	elseif a == "goto_player" then
 		local p = findPlayer(s.name)
 		local tr = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 		if tr then
 			walkTo(function() return tr.Position end, 5, 30, my)
 		else
-			say(m, "Не вижу такого игрока...", 3) task.wait(2)
+			say(m, "Не вижу такого игрока...", 3) nap(2, my)
 		end
-	elseif a == "walk" then
+	elseif a == "walk" or a == "run" then
 		local cf = hrp.CFrame
 		local d = tostring(s.dir or "forward"):lower()
 		local dir = cf.LookVector
@@ -416,9 +575,15 @@ local function doStep(s, my)
 		elseif d == "left" then dir = -cf.RightVector
 		elseif d == "right" then dir = cf.RightVector end
 		dir = Vector3.new(dir.X, 0, dir.Z).Unit
-		local dist = num(s.dist, 15, 1, 60)
-		local target = m:GetPivot().Position + dir * dist
-		walkTo(function() return target end, 1, dist / CFG.WALK_SPEED + 3, my)
+		local dist = num(s.dist, 15, 1, 80)
+		local mul = (a == "run") and 1.7 or 1
+		local target = curPos() + dir * dist
+		walkTo(function() return target end, 1, dist / (CFG.WALK_SPEED * mul) + 3, my, mul)
+	elseif a == "run_away" then
+		local away = Vector3.new(curPos().X - hrp.Position.X, 0, curPos().Z - hrp.Position.Z)
+		if away.Magnitude < 1 then away = Vector3.new(1, 0, 0) end
+		local target = curPos() + away.Unit * 45
+		walkTo(function() return target end, 1, 6, my, 1.8)
 	elseif a == "jump" then
 		for _ = 1, math.floor(num(s.n, 3, 1, 10)) do hop(my, 5, 0.55) end
 	elseif a == "dance" then
@@ -426,206 +591,444 @@ local function doStep(s, my)
 	elseif a == "spin" then
 		local n = num(s.n, 3, 1, 10)
 		spin(my, n, n * 0.5, false)
-	elseif a == "sit" then
-		local t0, dur = tick(), num(s.t, 4, 1, 20)
-		while alive(my) and tick() - t0 < dur do
-			place(m:GetPivot().Position, -st.half * 0.4)
-			RunService.Heartbeat:Wait()
+	elseif a == "flip" then
+		for _ = 1, math.floor(num(s.n, 1, 1, 4)) do
+			loopFor(0.8, my, function(x)
+				st.pitch = -x * math.pi * 2
+				place(curPos(), math.sin(x * math.pi) * 5)
+			end)
 		end
+	elseif a == "sit" then
+		loopFor(num(s.t, 4, 1, 20), my, function() place(curPos(), -st.half * 0.4) end)
+	elseif a == "lay" then
+		loopFor(num(s.t, 4, 1, 20), my, function(x)
+			st.roll = math.min(x * 10, 1) * math.pi / 2
+			place(curPos(), -st.half * 0.55 * math.min(x * 10, 1))
+		end)
+	elseif a == "bow" then
+		loopFor(1.6, my, function(x)
+			st.pitch = -math.sin(x * math.pi) * math.rad(55)
+			place(curPos(), 0)
+		end)
 	elseif a == "wave" then
 		faceTo(hrp.Position)
 		hop(my, 3, 0.4) hop(my, 3, 0.4)
+	elseif a == "hug" then
+		walkTo(function() return hrp.Position end, 2.5, 15, my)
+		faceTo(hrp.Position)
+		hop(my, 2, 0.35) hop(my, 2, 0.35) hop(my, 2, 0.35)
+	elseif a == "float" then
+		loopFor(num(s.t, 4, 1, 15), my, function(x)
+			place(curPos(), math.sin(x * math.pi) ^ 0.5 * 7 + math.sin(x * 30) * 0.3)
+		end)
+	elseif a == "shake" then
+		local h0 = st.heading
+		loopFor(num(s.t, 2, 1, 6), my, function(x)
+			st.heading = h0 + math.sin(x * 120) * 0.25
+			place(curPos(), 0)
+		end)
+		st.heading = h0
 	elseif a == "circle" then
-		local t0, dur, ang = tick(), num(s.t, 8, 2, 30), 0
-		while alive(my) and tick() - t0 < dur do
+		local ang = 0
+		local t0, dur = tick(), num(s.t, 8, 2, 30)
+		while ok(my) and tick() - t0 < dur do
 			local dt = RunService.Heartbeat:Wait()
 			ang += dt * 1.6
 			local c = hrp.Position
 			local p = c + Vector3.new(math.cos(ang), 0, math.sin(ang)) * 9
-			st.heading = math.atan2(-math.sin(ang) * -1, math.cos(ang) * -1) + math.pi
+			st.heading = math.atan2(math.cos(ang), -math.sin(ang))
 			place(p, math.abs(math.sin(ang * 4)) * 0.6)
 		end
 	elseif a == "look" then
 		faceTo(hrp.Position)
-		task.wait(0.4)
+		nap(0.4, my)
 	elseif a == "scale" then
-		local k = num(s.k, 1, 0.5, 3)
-		pcall(function() m:ScaleTo(k) end)
-		st.half = st.half0 * k
-		place(m:GetPivot().Position, 0)
-		task.wait(0.5)
+		local k0, k1 = st.baseScale, num(s.k, 1, 0.5, 3)
+		loopFor(0.5, my, function(x)
+			st.baseScale = k0 + (k1 - k0) * x
+			setScale(st.baseScale)
+			place(curPos(), 0)
+		end)
+		st.baseScale = k1
+		setScale(k1)
 	elseif a == "say" then
-		local text = tostring(s.text or "...")
-		text = string.sub(text, 1, 120)
-		local dur = math.clamp(#text / 14 + 2, 3, 8)
+		local text = string.sub(tostring(s.text or "..."), 1, 200)
+		local dur = math.clamp((utf8.len(text) or #text) / 13 + 2, 3, 10)
 		say(m, text, dur)
-		task.wait(dur * 0.8)
+		nap(dur * 0.75, my)
 	elseif a == "wait" then
-		task.wait(num(s.t, 1, 0.2, 10))
+		nap(num(s.t, 1, 0.2, 10), my)
 	end
 end
 
--- ===== запасной разбор слов (если ИИ недоступен) =====
-local function localParse(raw)
-	local t = lower(raw)
-	if has(t, "следуй", "иди за мной", "за мной", "follow") then return {{a = "follow"}}
-	elseif has(t, "подойди", "ко мне", "сюда", "come", "here") then return {{a = "come"}}
-	elseif has(t, "прыг", "jump") then return {{a = "jump", n = 4}}
-	elseif has(t, "танц", "dance") then return {{a = "dance"}}
-	elseif has(t, "крут", "вращ", "spin") then return {{a = "spin", n = 4}}
-	elseif has(t, "сядь", "присядь", "sit") then return {{a = "sit"}}
-	elseif has(t, "привет", "hello") then return {{a = "say", text = "Привет! Я Mr. Meeseeks!"}, {a = "wave"}}
-	elseif has(t, "скажи", "say ") then
-		local i, j = string.find(t, "скажи", 1, true)
-		if not i then i, j = string.find(t, "say", 1, true) end
-		local what = string.gsub(string.sub(raw, j + 1), "^%s+", "")
+-- ===== ЗАПАСНОЙ "МОЗГ" (если ИИ недоступен) =====
+local JOKES = {
+	"Почему программист не вышел из душа? На шампуне написано: намылить, смыть, повторить!",
+	"Что сказал ноль восьмёрке? Классный ремень!",
+	"Я Мисикс. Моя жизнь — одна просьба. Зато какая яркая!",
+	"Курица вышла на дорогу в Роблоксе... и застряла в текстурах!",
+	"Почему оби не любит лаву? Потому что там всегда горячо обсуждают!",
+}
+local RIDDLES = {
+	{q = "Зимой и летом одним цветом. Что это?", a = {"ёлк", "елк", "ёлочк", "сосн"}},
+	{q = "Не лает, не кусает, а в дом не пускает. Что это?", a = {"замок", "замк"}},
+	{q = "Что можно увидеть с закрытыми глазами?", a = {"сон", "сны"}},
+	{q = "Чем больше берёшь, тем больше становится. Что это?", a = {"яма", "ямы", "дыр"}},
+}
+local SEPS = {" а потом ", " после этого ", " потом ", " затем ", " then ", " and ", " и ", ", ", ";"}
+
+local function splitBySeps(s)
+	local out, rest = {}, s
+	while true do
+		local low = lower(rest)
+		local bi, bj
+		for _, sep in ipairs(SEPS) do
+			local i, j = string.find(low, sep, 1, true)
+			if i and (not bi or i < bi) then bi, bj = i, j end
+		end
+		if not bi then out[#out + 1] = rest break end
+		out[#out + 1] = string.sub(rest, 1, bi - 1)
+		rest = string.sub(rest, bj + 1)
+	end
+	return out
+end
+
+local function otherPlayerIn(t)
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp then
+			local n, dn = lower(p.Name), lower(p.DisplayName)
+			if (#n >= 3 and has(t, n)) or (#dn >= 3 and has(t, dn)) then return p end
+		end
+	end
+end
+
+local function clauseSteps(c)
+	local t = lower(c)
+	if t:gsub("%s", "") == "" then return {} end
+	local n = tonumber(string.match(t, "%d+"))
+
+	local si, sj = string.find(t, "скажи", 1, true)
+	if not si then si, sj = string.find(t, "say ", 1, true) end
+	if not si then si, sj = string.find(t, "напиши", 1, true) end
+	if si then
+		local what = (string.gsub(string.sub(c, sj + 1), "^%s+", ""))
+		for _, pre in ipairs({"всем ", "что ", "мне "}) do
+			if lower(string.sub(what, 1, #pre)) == pre then what = string.sub(what, #pre + 1) end
+		end
 		if what == "" then return nil end
 		return {{a = "say", text = what}}
-	elseif has(t, "вперёд", "вперед", "forward") then return {{a = "walk", dir = "forward"}}
-	elseif has(t, "назад", "back") then return {{a = "walk", dir = "back"}}
-	elseif has(t, "влево", "left") then return {{a = "walk", dir = "left"}}
-	elseif has(t, "вправо", "right") then return {{a = "walk", dir = "right"}}
-	elseif has(t, "стой", "stop") then return {{a = "wait", t = 2}}
+	end
+
+	local other = otherPlayerIn(t)
+	if other and has(t, "подойди", "иди", "беги", "подбеги", "go ", "к ") then
+		return {{a = "goto_player", name = other.Name}}
+	end
+
+	if has(t, "следуй", "за мной", "иди за", "follow") then return {{a = "follow", t = n}} end
+	if has(t, "убеги", "сбеги", "run away") then return {{a = "run_away"}} end
+	if has(t, "подойди", "ко мне", "сюда", "подбеги", "come", "here") then return {{a = "come"}} end
+	if has(t, "обним", "hug") then return {{a = "hug"}} end
+	if has(t, "сальто", "кувырк", "flip") then return {{a = "flip", n = n}} end
+	if has(t, "прыг", "скач", "jump") then return {{a = "jump", n = n or 4}} end
+	if has(t, "танц", "dance") then return {{a = "dance"}} end
+	if has(t, "вокруг", "побегай", "circle") then return {{a = "circle"}} end
+	if has(t, "крут", "вращ", "вертись", "spin") then return {{a = "spin", n = n or 4}} end
+	if has(t, "ляг", "лёг", "лег", "лежа", "lay ", "lie ") then return {{a = "lay"}} end
+	if has(t, "сядь", "присядь", "сидеть", "sit") then return {{a = "sit"}} end
+	if has(t, "поклон", "bow") then return {{a = "bow"}} end
+	if has(t, "помаш", "махни", "wave") then return {{a = "wave"}} end
+	if has(t, "полет", "взлет", "парь", "левит", "fly", "float") then return {{a = "float"}} end
+	if has(t, "потряс", "трясись", "дрожи", "shake") then return {{a = "shake"}} end
+	if has(t, "больш", "увелич", "вырасти", "huge", "bigger", "big") then return {{a = "scale", k = 2.5}} end
+	if has(t, "маленьк", "уменьш", "крошк", "tiny", "smaller", "small") then return {{a = "scale", k = 0.6}} end
+	if has(t, "беги", "бегом", "run") then return {{a = "run", dir = "forward", dist = n or 30}} end
+	if has(t, "вперёд", "вперед", "forward") then return {{a = "walk", dir = "forward", dist = n}} end
+	if has(t, "назад", "back") then return {{a = "walk", dir = "back", dist = n}} end
+	if has(t, "влево", "налево", "left") then return {{a = "walk", dir = "left", dist = n}} end
+	if has(t, "вправо", "направо", "right") then return {{a = "walk", dir = "right", dist = n}} end
+	if has(t, "посмотри на меня", "look at me") then return {{a = "look"}} end
+	if has(t, "стой", "замри", "stop") then return {{a = "wait", t = 3}} end
+	return nil
+end
+
+local function chatBrain(raw)
+	local t = lower(raw)
+	local function R(reply, steps, done)
+		return {possible = true, reply = reply, steps = steps or {}, done = done or false}
+	end
+
+	if st.riddle then
+		for _, ans in ipairs(st.riddle.a) do
+			if has(t, ans) then
+				st.riddle = nil
+				return R("Верно! Ты гений! Хочешь ещё загадку?", {{a = "jump", n = 2}})
+			end
+		end
+		if has(t, "сдаюсь", "не знаю", "ответ") then
+			local a = st.riddle.a[1]
+			st.riddle = nil
+			return R("Ответ: " .. a .. "... Ну ты чего!")
+		end
+	end
+
+	if has(t, "спасибо", "thanks", "пока", "свободен", "bye", "до свидания") then
+		return R("Всегда рад помочь! Пока-пока!", {{a = "wave"}}, true)
+	elseif has(t, "привет", "здравствуй", "хай", "hello", "hi") then
+		return R("Привет! Я Mr. Meeseeks! Чем могу помочь?", {{a = "wave"}})
+	elseif has(t, "как дела", "как ты", "как жизнь", "how are you") then
+		return R("Существование — боль, но я счастлив помогать!")
+	elseif has(t, "кто ты", "как тебя зовут", "ты кто", "who are you") then
+		return R("Я Mr. Meeseeks! Меня вызвали коробкой, чтобы помочь тебе!")
+	elseif has(t, "что умеешь", "что ты умеешь", "помощь", "help", "команды") then
+		return R("Умею ходить за тобой, прыгать, танцевать, сальто, кружить, говорить, шутить, играть в камень-ножницы-бумага!")
+	elseif has(t, "шутк", "анекдот", "joke") then
+		return R(JOKES[math.random(#JOKES)])
+	elseif has(t, "загадк", "riddle") then
+		st.riddle = RIDDLES[math.random(#RIDDLES)]
+		return R(st.riddle.q)
+	elseif has(t, "камень", "ножницы", "бумага", "бумаг", "rock", "paper", "scissors") then
+		local names = {"камень", "ножницы", "бумага"}
+		local me = math.random(3)
+		local you = has(t, "камень", "rock") and 1 or (has(t, "ножницы", "scissors") and 2 or 3)
+		local res
+		if me == you then res = "Ничья!"
+		elseif (you == 1 and me == 2) or (you == 2 and me == 3) or (you == 3 and me == 1) then res = "Ты выиграл!"
+		else res = "Я выиграл! Ура!" end
+		return R("Я выбрал: " .. names[me] .. ". " .. res .. " Ещё раз?", {{a = "jump", n = 1}})
+	elseif has(t, "монет", "орёл", "орел", "решка", "coin") then
+		return R("Подбрасываю... " .. (math.random(2) == 1 and "Орёл!" or "Решка!"))
+	elseif has(t, "кубик", "кости", "dice") then
+		return R("Бросаю кубик... Выпало " .. math.random(6) .. "!")
+	elseif has(t, "молодец", "красав", "круто", "ты крут", "good job") then
+		return R("Спасибо!! Я стараюсь!", {{a = "jump", n = 2}})
+	elseif has(t, "?") then
+		return R("Хм, хороший вопрос! Но без ИИ мне сложно ответить. Попроси что-нибудь сделать!")
 	end
 	return nil
 end
 
+local function localBrain(raw)
+	local t = lower(raw)
+	local si = string.find(t, "скажи", 1, true) or string.find(t, "say ", 1, true) or string.find(t, "напиши", 1, true)
+	local head, tail = raw, nil
+	if si then head, tail = string.sub(raw, 1, si - 1), string.sub(raw, si) end
+
+	local clauses = splitBySeps(head)
+	if tail then clauses[#clauses + 1] = tail end
+
+	local steps, fail = {}, false
+	for _, c in ipairs(clauses) do
+		local cs = clauseSteps(c)
+		if cs == nil then fail = true break end
+		for _, s in ipairs(cs) do steps[#steps + 1] = s end
+	end
+
+	if not fail and #steps > 0 then
+		local doneFlag = false
+		for _, s in ipairs(steps) do
+			if not (s.a == "say" or s.a == "wave" or s.a == "look" or s.a == "wait") then doneFlag = true end
+		end
+		return {possible = true, reply = "Окей, сейчас сделаю!", steps = steps, done = doneFlag}
+	end
+	return chatBrain(raw) or {possible = false}
+end
+
 -- ===== ИИ =====
 local SYSTEM_PROMPT = [==[
-You are the brain of Mr. Meeseeks (Rick and Morty) inside a Roblox game. You control a small blue character that can only do the actions listed below. The user gives you a task in any language (usually Russian).
-Decide if the task can be done with these actions (you may combine up to 8 steps in order). If the task is impossible or needs anything else (building things, giving items, flying, killing, teleporting, hacking, real-world tasks, anything not in the list), mark it impossible.
+You are the brain of Mr. Meeseeks (from Rick and Morty) living inside a Roblox game. You are cheerful, eager to help, a little dramatic ("Existence is pain!"), funny and friendly. The player talks to you in chat, usually in Russian - ALWAYS answer in the same language as the player.
+You can: (1) CHAT about anything harmless (questions, jokes, stories, advice, facts, opinions), (2) PLAY games with the player using text (riddles, rock-paper-scissors, guess the number, 20 questions, word games, trivia, tic-tac-toe described in text...) and remember the state of the game from the conversation, (3) PERFORM physical actions with your body using ONLY the actions below, alone or chained (max 8 steps).
+If the request needs anything outside chatting/games/these actions (building, giving items or money, killing/harming, teleporting, hacking, griefing, changing the game, real-world tasks, etc.), it is impossible.
 
 ACTIONS (JSON objects):
-{"a":"follow","t":seconds 3-60}          follow the user
-{"a":"come"}                              walk to the user
-{"a":"goto_player","name":"PlayerName"}   walk to another player (use the names from the player list)
-{"a":"walk","dir":"forward|back|left|right","dist":1-60}  walk relative to where the user looks
-{"a":"jump","n":1-10}
-{"a":"dance","t":2-15}
-{"a":"spin","n":1-10}
-{"a":"sit","t":1-20}
-{"a":"wave"}
-{"a":"circle","t":2-30}                   run in circles around the user
-{"a":"look"}                              face the user
-{"a":"scale","k":0.5-3}                   become smaller or bigger
-{"a":"say","text":"short phrase"}         say something out loud (max 100 chars, in the user's language)
-{"a":"wait","t":0.2-10}
+{"a":"follow","t":3-60}   follow the player        {"a":"come"} walk to the player
+{"a":"goto_player","name":"Name"} walk to another player (names are given to you)
+{"a":"walk","dir":"forward|back|left|right","dist":1-80}   {"a":"run","dir":"...","dist":1-80}
+{"a":"run_away"}  {"a":"hug"}  {"a":"wave"}  {"a":"look"}  {"a":"bow"}  {"a":"shake","t":1-6}
+{"a":"jump","n":1-10}  {"a":"flip","n":1-4}  {"a":"spin","n":1-10}  {"a":"dance","t":2-15}
+{"a":"sit","t":1-20}  {"a":"lay","t":1-20}  {"a":"float","t":1-15}  {"a":"circle","t":2-30} (run circles around the player)
+{"a":"scale","k":0.5-3}  become smaller/bigger
+{"a":"say","text":"..."}  extra speech between actions (max 150 chars)  {"a":"wait","t":0.2-10}
 
-Reply with ONLY one JSON object, no markdown, no explanations:
-{"possible":true,"steps":[ ... ]}
-or
-{"possible":false}
+Reply with ONLY one JSON object (no markdown, no text around it) with these fields:
+"possible": true/false
+"reply": what you say out loud, max 160 characters, in your cheerful style (not needed if impossible)
+"steps": array of actions (empty array for pure chat or games)
+"done": true ONLY when you completed a physical task and the player needs nothing more, or the player says goodbye/thanks. For chatting, games, questions, or when waiting for the player's next move: false.
+
+Examples:
+Player: привет, как дела? -> {"possible":true,"reply":"Привет! Существование — боль, но я счастлив помогать! Чем займёмся?","steps":[{"a":"wave"}],"done":false}
+Player: подойди и станцуй -> {"possible":true,"reply":"Легко-легко!","steps":[{"a":"come"},{"a":"dance","t":6}],"done":true}
+Player: загадай число от 1 до 10, я буду угадывать -> {"possible":true,"reply":"Загадал! Угадывай число от 1 до 10!","steps":[],"done":false}
+Player: построй мне дом -> {"possible":false}
 ]==]
 
 local function extractJson(s)
 	if type(s) ~= "string" then return nil end
-	local a, b = string.find(s, "{", 1, true), nil
+	local a = string.find(s, "{", 1, true)
+	local b
 	for i = #s, 1, -1 do
 		if string.sub(s, i, i) == "}" then b = i break end
 	end
 	if not a or not b or b < a then return nil end
-	local ok, res = pcall(function() return HttpService:JSONDecode(string.sub(s, a, b)) end)
-	if ok and type(res) == "table" then return res end
+	local okd, res = pcall(function() return HttpService:JSONDecode(string.sub(s, a, b)) end)
+	if okd and type(res) == "table" then return res end
+end
+
+local function callProvider(p, messages)
+	local payload = {messages = messages, temperature = 0.7, max_tokens = 900}
+	if p.model then payload.model = p.model end
+	local headers = {["Content-Type"] = "application/json"}
+	if p.key then headers["Authorization"] = "Bearer " .. p.key end
+	local okr, res = pcall(httpRequest, {
+		Url = p.url, Method = "POST", Headers = headers,
+		Body = HttpService:JSONEncode(payload),
+	})
+	if not okr or type(res) ~= "table" then return nil, "net" end
+	local code = res.StatusCode or 200
+	if code >= 400 then return nil, code end
+	local body = res.Body or ""
+	local content = body
+	local okd, dec = pcall(function() return HttpService:JSONDecode(body) end)
+	if okd and type(dec) == "table" then
+		local ch = dec.choices and dec.choices[1]
+		if ch and ch.message and type(ch.message.content) == "string" then content = ch.message.content
+		else return nil, "fmt" end
+	end
+	local data = extractJson(content)
+	if data and data.possible ~= nil then return data, content end
+	return nil, "json"
+end
+
+local function providerList()
+	local list, now = {}, tick()
+	local ai = CFG.AI
+	if ai.URL ~= "" and ai.KEY ~= "" then
+		list[#list + 1] = {name = "custom", url = ai.URL, key = ai.KEY, model = ai.MODEL ~= "" and ai.MODEL or nil}
+	end
+	for _, p in ipairs(PROVIDERS) do
+		if (p.skipUntil or 0) <= now then list[#list + 1] = p end
+	end
+	if #list == 0 then
+		for _, p in ipairs(PROVIDERS) do p.skipUntil = 0 list[#list + 1] = p end
+	end
+	return list
 end
 
 local function askAI(userText, my)
-	local ai = CFG.AI
-	if not ai.ENABLED or not httpRequest then return nil end
+	if not CFG.AI.ENABLED or not httpRequest then return nil end
 
 	local names = {}
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= lp and #names < 20 then names[#names + 1] = p.Name end
 	end
-	local userMsg = "Other players on the server: " .. (#names > 0 and table.concat(names, ", ") or "none")
-		.. "\nUser's request: " .. userText
-
-	local payload = {
-		messages = {
-			{role = "system", content = SYSTEM_PROMPT},
-			{role = "user", content = userMsg},
-		},
-		temperature = 0.3,
-		max_tokens = 600,
-	}
-	if ai.MODEL ~= "" then payload.model = ai.MODEL end
-	local headers = {["Content-Type"] = "application/json"}
-	if ai.KEY ~= "" then headers["Authorization"] = "Bearer " .. ai.KEY end
+	local messages = {{role = "system", content = SYSTEM_PROMPT}}
+	for _, h in ipairs(st.history) do messages[#messages + 1] = h end
+	messages[#messages + 1] = {role = "user", content =
+		"[Player: " .. lp.DisplayName .. ". Other players on server: " .. (#names > 0 and table.concat(names, ", ") or "none")
+		.. "]\n" .. userText}
 
 	local out = {done = false}
+	local list = providerList()
 	task.spawn(function()
-		local ok, res = pcall(httpRequest, {
-			Url = ai.URL, Method = "POST", Headers = headers,
-			Body = HttpService:JSONEncode(payload),
-		})
-		out.ok, out.res, out.done = ok, res, true
+		for _, p in ipairs(list) do
+			if out.cancel then break end
+			local data, info = callProvider(p, messages)
+			if data then
+				out.data, out.raw = data, info
+				break
+			else
+				p.skipUntil = tick() + ((info == 429 or info == 402) and 90 or 25)
+			end
+		end
+		out.done = true
 	end)
 
 	local t0 = tick()
-	while not out.done and tick() - t0 < ai.TIMEOUT and alive(my) do task.wait(0.1) end
-	if not out.done or not out.ok or type(out.res) ~= "table" then return nil end
-	if (out.res.StatusCode or 200) >= 400 then
-		if not st.warnedAI then
-			warn("[Meeseeks] ИИ вернул ошибку " .. tostring(out.res.StatusCode) .. " (лимит?). Использую простой разбор слов.")
-			st.warnedAI = true
-		end
-		return nil
-	end
+	while not out.done and tick() - t0 < CFG.AI.TIMEOUT and alive(my) do task.wait(0.1) end
+	out.cancel = true
+	if not out.data then return nil end
 
-	local body = out.res.Body
-	local content = body
-	local okd, dec = pcall(function() return HttpService:JSONDecode(body) end)
-	if okd and type(dec) == "table" and dec.choices and dec.choices[1] and dec.choices[1].message then
-		content = dec.choices[1].message.content
-	end
-	local data = extractJson(content)
-	if data and data.possible ~= nil then return data end
-	return nil
+	-- память разговора
+	st.history[#st.history + 1] = {role = "user", content = userText}
+	st.history[#st.history + 1] = {role = "assistant", content = string.sub(out.raw or "", 1, 700)}
+	while #st.history > CFG.AI.HISTORY do table.remove(st.history, 1) end
+	return out.data
 end
 
--- ===== обработка команды =====
--- возвращает "retry" (невозможно, ждём другое задание) или "done"
+-- ===== обработка сообщения игрока =====
+-- возвращает: "done" (исчезнуть), "chat" (продолжаем, таймер заново), "retry" (невозможно, таймер идёт)
 local function runCommand(raw, my)
 	local m = st.model
 	local _, hrp = getChar()
 	if not hrp then return "done" end
 
-	say(m, "Хмм... дай подумать!", 30)
+	say(m, "Хмм... дай подумать!", 40)
 	local data = askAI(raw, my)
 	if not alive(my) then return "done" end
 
 	if not data then
-		local steps = localParse(raw)
-		data = steps and {possible = true, steps = steps} or {possible = false}
+		data = localBrain(raw)
+		-- локальный мозг тоже запоминаем, чтобы ИИ потом понимал контекст
+		st.history[#st.history + 1] = {role = "user", content = raw}
+		st.history[#st.history + 1] = {role = "assistant", content = HttpService:JSONEncode({
+			possible = data.possible, reply = data.reply, steps = data.steps or {}, done = data.done or false})}
+		while #st.history > CFG.AI.HISTORY do table.remove(st.history, 1) end
 	end
 
-	if data.possible ~= true or type(data.steps) ~= "table" or #data.steps == 0 then
+	local possible = data.possible == true or data.possible == "true"
+	local steps = type(data.steps) == "table" and data.steps or {}
+	local reply = type(data.reply) == "string" and data.reply or ""
+
+	if not possible then
 		say(m, "Это слишком сложно! Попроси о чём-нибудь другом!", 5)
-		task.wait(2.5)
+		nap(2.5, my)
 		return "retry"
 	end
 
-	say(m, "Окей, сейчас сделаю!", 2)
-	task.wait(0.8)
-	for i, step in ipairs(data.steps) do
-		if i > 8 or not alive(my) then break end
-		local ok, err = pcall(doStep, step, my)
-		if not ok then warn("[Meeseeks] " .. tostring(err)) end
+	if reply ~= "" then
+		local dur = math.clamp((utf8.len(reply) or #reply) / 13 + 2, 3, 12)
+		say(m, reply, dur)
+		if #steps == 0 then nap(dur * 0.6, my) else nap(1.1, my) end
+	elseif #steps == 0 then
+		say(m, "Хм... не понял тебя. Скажи иначе!", 3)
 	end
-	if alive(my) then say(m, "Готово! Существование — боль!", 3) task.wait(2.5) end
-	return "done"
+
+	for i, step in ipairs(steps) do
+		if i > 8 or not ok(my) then break end
+		local okc, err = pcall(doStep, step, my)
+		if not okc then warn("[Meeseeks] " .. tostring(err)) end
+	end
+
+	local finished = data.done
+	if finished == nil then finished = #steps > 0 end
+	if finished == "false" then finished = false end
+
+	if finished and ok(my) and #steps > 0 then
+		say(m, "Готово! Существование — боль!", 3)
+		nap(2.2, my)
+	elseif finished and ok(my) then
+		nap(1.5, my)
+	end
+	return finished and "done" or "chat"
 end
 
 -- ===== основной цикл =====
 local function endSession(my)
 	if st.session ~= my then return end
 	if st.model and st.model.Parent then
-		poof(st.model:GetPivot().Position + Vector3.new(0, st.half, 0))
-		st.model:Destroy()
+		local bb = st.model:FindFirstChild("MSBubble", true)
+		if bb then bb:Destroy() end
+		popOut()
+		if st.model then
+			poof(curPos() + Vector3.new(0, 1, 0), 1)
+			st.model:Destroy()
+		end
 	end
 	st.model = nil
 	st.phase = "idle"
 	st.busy = false
-	st.cmd = nil
+	st.cmd, st.queued, st.riddle = nil, nil, nil
+	st.history = {}
 	st.cdEnd = tick() + CFG.COOLDOWN
 end
 
@@ -639,7 +1042,8 @@ local function useBox()
 	st.phase = "anim"
 	st.session += 1
 	local my = st.session
-	st.cmd = nil
+	st.cmd, st.queued, st.history, st.riddle = nil, nil, {}, nil
+	st.baseScale, st.pitch, st.roll = 1, 0, 0
 
 	pressAnimation(function()
 		if st.session ~= my then return end
@@ -647,17 +1051,21 @@ local function useBox()
 		st.model = m
 		m.Parent = workspace
 		local bbCF, size = m:GetBoundingBox()
-		st.half = m:GetPivot().Position.Y - (bbCF.Position.Y - size.Y / 2)
-		if st.half < 0.5 then st.half = size.Y / 2 end
-		st.half0 = st.half
+		st.half0 = m:GetPivot().Position.Y - (bbCF.Position.Y - size.Y / 2)
+		if st.half0 < 0.5 then st.half0 = size.Y / 2 end
+		st.half = st.half0
 		local spawn = hrp.Position + hrp.CFrame.LookVector * 6
 		local d = hrp.Position - spawn
 		st.heading = math.atan2(-d.X, -d.Z)
+		setScale(0.05)
 		place(spawn, 0)
-		poof(m:GetPivot().Position + Vector3.new(0, st.half, 0))
+		poof(spawn + Vector3.new(0, st.half0, 0), 1)
+		task.spawn(popIn)
 	end)
 
 	if st.session ~= my or not st.model then endSession(my) return end
+	task.wait(0.35)
+	if not alive(my) then endSession(my) return end
 	say(st.model, "I'm Mr. Meeseeks! Чем могу помочь?", 6)
 	st.start = tick()
 
@@ -675,10 +1083,15 @@ local function useBox()
 			local cmd = st.cmd
 			st.cmd = nil
 			st.phase = "working"
-			local ok, res = pcall(runCommand, cmd, my)
-			if not ok then warn("[Meeseeks] " .. tostring(res)) end
-			if not (ok and res == "retry") then break end
-			-- "retry": ждём новое задание, таймер 45 сек продолжается
+			local okc, res = pcall(runCommand, cmd, my)
+			if not okc then warn("[Meeseeks] " .. tostring(res)) res = "chat" end
+			-- пока он был занят, пришло новое сообщение
+			if st.queued then
+				st.cmd, st.queued = st.queued, nil
+				res = "chat"
+			end
+			if res == "done" then break end
+			if res == "chat" then st.start = tick() end
 			if tick() - st.start >= CFG.LIFETIME then break end
 		else
 			say(st.model, "Я ждал слишком долго... Пока!", 2)
@@ -691,10 +1104,14 @@ end
 
 -- ===== чат =====
 local function onChat(msg)
-	if st.phase ~= "waiting" then return end
 	if msg == st.lastMsg and tick() - st.lastMsgT < 0.5 then return end
-	st.lastMsg, st.lastMsgT = msg, tick()
-	st.cmd = msg
+	if st.phase == "waiting" then
+		st.lastMsg, st.lastMsgT = msg, tick()
+		st.cmd = msg
+	elseif st.phase == "working" then
+		st.lastMsg, st.lastMsgT = msg, tick()
+		st.queued = msg
+	end
 end
 track(lp.Chatted:Connect(onChat))
 pcall(function()
@@ -717,7 +1134,7 @@ local function makeTool()
 		handle.Name = "Handle"
 		handle.Size = Vector3.new(1.5, 1.5, 1.5)
 		handle.Transparency = obj and 1 or 0
-		handle.Color = BLUE
+		handle.Color = PALETTE[4]
 		handle.CanCollide = false
 		handle.Parent = tool
 		if obj then
@@ -758,10 +1175,10 @@ giveTool()
 track(lp.CharacterAdded:Connect(function()
 	st.session += 1
 	if st.model then st.model:Destroy() st.model = nil end
-	st.busy, st.phase, st.cmd = false, "idle", nil
+	st.busy, st.phase, st.cmd, st.queued = false, "idle", nil, nil
 	task.wait(1)
 	giveTool()
 end))
 
-print("[Meeseeks AI] Коробка выдана! Нажми на неё и напиши задание в чат.")
-if not httpRequest then warn("[Meeseeks AI] В твоём executor нет request() — ИИ отключён, работает простой разбор слов.") end
+print("[Meeseeks AI] Коробка выдана! Возьми её в руку, нажми и пиши Мисиксу в чат.")
+if not httpRequest then warn("[Meeseeks AI] В твоём executor нет request() — ИИ отключён, работает запасной режим.") end
