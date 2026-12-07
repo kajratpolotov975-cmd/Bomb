@@ -1,0 +1,1743 @@
+--[[
+	MR. MEESEEKS BOX  |  Delta (Roblox)
+	----------------------------------------------------------------
+	1. В рюкзак выдаётся коробка Мисиксов (модель 14137937608).
+	2. Берёшь её в руку и тапаешь: ДРУГАЯ рука нажимает на кнопку коробки.
+	3. Мультяшный голубой "пуф", и перед тобой Mr. Meeseeks (модель 373364129).
+	4. У него ИИ-мозг: с ним можно болтать, играть и давать задания.
+	5. Невозможное он отклоняет: "Это слишком сложно! Попроси о чём-нибудь другом!"
+	6. Если молчишь 45 сек, он исчезает в голубом облаке. Перезарядка коробки 3 сек.
+
+	Всё локальное (FE): видишь это только ты.
+]]
+
+-- ================= НАСТРОЙКИ =================
+local CONFIG = {
+	BOX_ID       = 14137937608, -- модель коробки
+	MEESEEKS_ID  = 373364129,   -- модель Мисикса
+	IDLE_TIME    = 45,          -- сек. ждёт фразу, потом исчезает (после каждой реплики отсчёт заново)
+	MAX_LIFETIME = 600,         -- сек. максимум, сколько он может болтать
+	COOLDOWN     = 3,           -- сек. перезарядка коробки
+	SPAWN_DIST   = 6,           -- на каком расстоянии от тебя появляется
+	TASK_TIME    = 12,          -- сек. длится задание "иди за мной" (без ИИ)
+	WALK_SPEED   = 16,
+	POOF_SOUND   = 0,           -- id звука взрыва (0 = без звука)
+	BOX_SOUND    = 0,           -- id звука нажатия (0 = без звука)
+
+	-- ===== ИИ-мозг Мисикса =====
+	-- Провайдер: pollinations (бесплатно, без ключа, но ~1 ответ в 30 сек),
+	-- groq или gemini (бесплатный ключ, ответы за пару секунд), custom (свой адрес в поле URL).
+	-- Ключ можно вставить на сайте, он сам подставится в скачанный файл.
+	AI_ENABLED   = true,        -- false = только встроенные простые команды
+	AI_PROVIDER  = "pollinations",
+	AI_KEY       = "",
+	AI_MODEL     = "",          -- пусто = модель по умолчанию для провайдера
+	AI_URL       = "",          -- нужен только для custom
+	AI_TIMEOUT   = 40,          -- сек. ждать ответ ИИ
+	AI_MEMORY    = 14,          -- сколько последних реплик он помнит
+	PLAN_MAX     = 8,           -- макс. действий за один ответ
+	PLAN_TIME    = 45,          -- макс. сек. на выполнение действий
+}
+
+local PROVIDERS = {
+	pollinations = { url = "https://text.pollinations.ai/openai/chat/completions", model = "openai-fast", gap = 31 },
+	groq = {
+		url = "https://api.groq.com/openai/v1/chat/completions", model = "openai/gpt-oss-120b",
+		extra = { reasoning_effort = "low" },
+	},
+	gemini = {
+		url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", model = "gemini-2.5-flash",
+		extra = { reasoning_effort = "none" },
+	},
+	custom = { url = "", model = "" },
+}
+
+-- ================= СЕРВИСЫ =================
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local Debris = game:GetService("Debris")
+local HttpService = game:GetService("HttpService")
+
+-- функция HTTP-запросов из эксплойта (в Delta это request)
+local httpRequest = (syn and syn.request) or (http and http.request) or http_request
+	or (fluxus and fluxus.request) or request
+
+local lp = Players.LocalPlayer
+if not lp then return end
+
+-- убираем старую копию, если скрипт запущен повторно
+local env = (getgenv and getgenv()) or _G
+if env.__MeeseeksBox and env.__MeeseeksBox.cleanup then
+	pcall(env.__MeeseeksBox.cleanup)
+end
+
+-- ================= СОСТОЯНИЕ =================
+local BLUE = Color3.fromRGB(110, 200, 255)
+local conns = {}
+local session = nil          -- текущий Мисикс
+local animating = false      -- идёт анимация нажатия
+local tool, ownTool = nil, false
+local boxTemplate, meeseeksTemplate, loadingMT = nil, nil, false
+local cooldownEnd, cooldownLen = 0, CONFIG.COOLDOWN
+local activeShoulders = {}
+local gui = nil
+local onBoxUse
+
+local function track(c)
+	conns[#conns + 1] = c
+	return c
+end
+
+-- ================= УТИЛИТЫ =================
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then o.Parent = parent end
+	return o
+end
+
+local function lowerU(str)
+	local ok, res = pcall(function()
+		local out = {}
+		for _, cp in utf8.codes(str) do
+			if cp >= 0x410 and cp <= 0x42F then
+				cp = cp + 32
+			elseif cp == 0x401 then
+				cp = 0x451
+			elseif cp >= 65 and cp <= 90 then
+				cp = cp + 32
+			end
+			out[#out + 1] = utf8.char(cp)
+		end
+		return table.concat(out)
+	end)
+	return ok and res or string.lower(str)
+end
+
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+-- безопасно обрезает текст по числу символов (UTF-8)
+local function cut(str, n)
+	str = tostring(str or "")
+	if (utf8.len(str) or 0) > n then
+		return string.sub(str, 1, (utf8.offset(str, n + 1) or (#str + 1)) - 1)
+	end
+	return str
+end
+
+local function getRoot(char) return char and char:FindFirstChild("HumanoidRootPart") end
+local function getHum(char) return char and char:FindFirstChildOfClass("Humanoid") end
+
+local function playSound(id, parent)
+	if not id or id == 0 or not parent then return end
+	local s = mk("Sound", { SoundId = "rbxassetid://" .. id, Volume = 1 }, parent)
+	s:Play()
+	Debris:AddItem(s, 6)
+end
+
+local function startCooldown(sec)
+	cooldownLen = sec
+	cooldownEnd = os.clock() + sec
+end
+
+-- ================= МУЛЬТЯШНЫЕ ЭФФЕКТЫ =================
+local PUFF_COLORS = {
+	Color3.fromRGB(255, 255, 255), Color3.fromRGB(205, 240, 255),
+	Color3.fromRGB(145, 212, 255), Color3.fromRGB(95, 182, 250),
+}
+
+local function fxPart(props, parent)
+	props.Anchored = true
+	props.CanCollide = false
+	props.CanQuery = false
+	props.CanTouch = false
+	props.CastShadow = false
+	return mk("Part", props, parent)
+end
+
+-- смайлик/звёздочка, которая летит вверх и тает
+local function flyEmoji(container, pos, emoji, size, dist, life)
+	local p = fxPart({ Transparency = 1, Size = Vector3.one * 0.2, Position = pos }, container)
+	local bb = mk("BillboardGui", { Size = UDim2.fromOffset(size, size), AlwaysOnTop = true, MaxDistance = 250 }, p)
+	local lab = mk("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = emoji, TextScaled = true,
+		Font = Enum.Font.GothamBold,
+	}, bb)
+	TweenService:Create(p, TweenInfo.new(life, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = pos + dist }):Play()
+	TweenService:Create(lab, TweenInfo.new(life, Enum.EasingStyle.Linear), { TextTransparency = 1 }):Play()
+end
+
+local function emojiBurst(list, pos, n)
+	local fx = mk("Model", { Name = "MeeseeksFX" }, workspace)
+	Debris:AddItem(fx, 3)
+	for i = 1, n do
+		local offset = Vector3.new(math.random(-20, 20) / 10, math.random(0, 20) / 10, math.random(-20, 20) / 10)
+		local dist = Vector3.new(math.random(-50, 50) / 10, math.random(50, 90) / 10, math.random(-50, 50) / 10)
+		flyEmoji(fx, pos + offset, list[((i - 1) % #list) + 1], math.random(34, 50), dist, 1.2 + math.random() * 0.5)
+	end
+end
+
+local function confetti(pos)
+	local fx = mk("Model", { Name = "MeeseeksFX" }, workspace)
+	Debris:AddItem(fx, 3)
+	for _ = 1, 32 do
+		local p = fxPart({
+			Size = Vector3.new(0.35, 0.08, 0.22), Color = Color3.fromHSV(math.random(), 0.7, 1),
+			Material = Enum.Material.Neon, CFrame = CFrame.new(pos),
+		}, fx)
+		local up = pos + Vector3.new(math.random(-9, 9), math.random(6, 11), math.random(-9, 9))
+		local rot = CFrame.Angles(math.random() * 6, math.random() * 6, math.random() * 6)
+		TweenService:Create(p, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = CFrame.new(up) * rot }):Play()
+		task.delay(0.5, function()
+			if p.Parent then
+				local down = up - Vector3.new(math.random(-2, 2), 11, math.random(-2, 2))
+				TweenService:Create(p, TweenInfo.new(1.1, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+					CFrame = CFrame.new(down) * rot * CFrame.Angles(math.random() * 6, 0, math.random() * 6), Transparency = 1,
+				}):Play()
+			end
+		end)
+	end
+end
+
+-- большое мультяшное облако: пузыри с контуром, кольцо, звёзды и надпись ПУФ!
+local function cartoonPoof(pos, scale, feetPos, label)
+	scale = scale or 1
+	feetPos = feetPos or (pos - Vector3.new(0, 2.5 * scale, 0))
+	local fx = mk("Model", { Name = "MeeseeksFX" }, workspace)
+	Debris:AddItem(fx, 4)
+
+	-- круглые облачка разлетаются в стороны с "резиновым" отскоком
+	local count = 16
+	for i = 1, count do
+		local ang = (i / count) * math.pi * 2 + math.random() * 0.5
+		local dist = (3 + math.random() * 2.5) * scale
+		local lift = (math.random() * 2.5 - 0.3) * scale
+		local s0 = (0.5 + math.random() * 0.4) * scale
+		local s1 = (2.0 + math.random() * 2.2) * scale
+		local from = pos + Vector3.new(0, 0.2 * scale, 0)
+		local to = from + Vector3.new(math.cos(ang) * dist, lift, math.sin(ang) * dist)
+		local ball = fxPart({
+			Shape = Enum.PartType.Ball, Material = Enum.Material.SmoothPlastic,
+			Color = PUFF_COLORS[math.random(1, #PUFF_COLORS)], Size = Vector3.one * s0, Position = from,
+		}, fx)
+		local t1 = 0.28 + math.random() * 0.12
+		TweenService:Create(ball, TweenInfo.new(t1, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Position = to, Size = Vector3.one * s1,
+		}):Play()
+		task.delay(t1 + 0.05, function()
+			if ball.Parent then
+				TweenService:Create(ball, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+					Transparency = 1, Size = Vector3.one * s1 * 0.5, Position = to + Vector3.new(0, 1.5 * scale, 0),
+				}):Play()
+			end
+		end)
+	end
+
+	-- большой центральный пузырь
+	local core = fxPart({
+		Shape = Enum.PartType.Ball, Material = Enum.Material.SmoothPlastic, Color = Color3.fromRGB(235, 248, 255),
+		Size = Vector3.one * 0.5, Position = pos,
+	}, fx)
+	TweenService:Create(core, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = Vector3.one * 6 * scale }):Play()
+	task.delay(0.3, function()
+		if core.Parent then
+			TweenService:Create(core, TweenInfo.new(0.4), { Transparency = 1, Size = Vector3.one * 8 * scale }):Play()
+		end
+	end)
+
+	-- мультяшный тёмно-голубой контур вокруг облачков
+	local hl = mk("Highlight", {
+		Adornee = fx, FillTransparency = 1, OutlineColor = Color3.fromRGB(35, 105, 200),
+		OutlineTransparency = 0, DepthMode = Enum.HighlightDepthMode.Occluded,
+	}, fx)
+	task.delay(0.45, function()
+		if hl.Parent then
+			TweenService:Create(hl, TweenInfo.new(0.45), { OutlineTransparency = 1 }):Play()
+		end
+	end)
+
+	-- кольцо-ударная волна по земле
+	local ring = fxPart({
+		Shape = Enum.PartType.Cylinder, Material = Enum.Material.Neon, Color = Color3.fromRGB(140, 215, 255),
+		Transparency = 0.15, Size = Vector3.new(0.25, 2, 2),
+		CFrame = CFrame.new(feetPos + Vector3.new(0, 0.15, 0)) * CFrame.Angles(0, 0, math.rad(90)),
+	}, fx)
+	TweenService:Create(ring, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.25, 18 * scale, 18 * scale), Transparency = 1,
+	}):Play()
+
+	-- звёздочки и сердечки
+	local stars = { "⭐", "💙", "✨" }
+	for i = 1, 8 do
+		local ang = (i / 8) * math.pi * 2
+		local dist = Vector3.new(math.cos(ang) * 6 * scale, 2 + math.random() * 3, math.sin(ang) * 6 * scale)
+		flyEmoji(fx, pos, stars[((i - 1) % #stars) + 1], 36, dist, 0.9)
+	end
+
+	-- надпись ПУФ!
+	local tp = fxPart({ Transparency = 1, Size = Vector3.one * 0.2, Position = pos + Vector3.new(0, 3.2 * scale, 0) }, fx)
+	local bb = mk("BillboardGui", { Size = UDim2.fromOffset(0, 0), AlwaysOnTop = true, MaxDistance = 250 }, tp)
+	local lab = mk("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = label or "ПУФ!", TextScaled = true,
+		Font = Enum.Font.FredokaOne, TextColor3 = Color3.new(1, 1, 1),
+	}, bb)
+	local stroke = mk("UIStroke", { Color = Color3.fromRGB(40, 120, 230), Thickness = 4 }, lab)
+	TweenService:Create(bb, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = UDim2.fromOffset(190, 80) }):Play()
+	TweenService:Create(tp, TweenInfo.new(1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = tp.Position + Vector3.new(0, 2.5, 0) }):Play()
+	task.delay(0.7, function()
+		if lab.Parent then
+			TweenService:Create(lab, TweenInfo.new(0.35), { TextTransparency = 1 }):Play()
+			TweenService:Create(stroke, TweenInfo.new(0.35), { Transparency = 1 }):Play()
+		end
+	end)
+
+	-- дымок и искры
+	local p = fxPart({ Transparency = 1, Size = Vector3.one, Position = pos }, fx)
+	local cloud = mk("ParticleEmitter", {
+		Texture = "rbxasset://textures/particles/smoke_main.dds",
+		Color = ColorSequence.new(Color3.fromRGB(215, 242, 255), Color3.fromRGB(110, 190, 255)),
+		LightEmission = 0.4, LightInfluence = 0,
+		Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 2 * scale), NumberSequenceKeypoint.new(1, 7 * scale) }),
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.2), NumberSequenceKeypoint.new(0.7, 0.5), NumberSequenceKeypoint.new(1, 1),
+		}),
+		Lifetime = NumberRange.new(0.7, 1.3), Speed = NumberRange.new(8 * scale, 18 * scale),
+		SpreadAngle = Vector2.new(180, 180), Rotation = NumberRange.new(0, 360), RotSpeed = NumberRange.new(-90, 90),
+		Drag = 4, Rate = 0,
+	}, p)
+	cloud:Emit(26)
+	local sparks = mk("ParticleEmitter", {
+		Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(120, 210, 255)),
+		LightEmission = 1, LightInfluence = 0,
+		Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1.2 * scale), NumberSequenceKeypoint.new(1, 0) }),
+		Lifetime = NumberRange.new(0.5, 1), Speed = NumberRange.new(12 * scale, 26 * scale),
+		SpreadAngle = Vector2.new(180, 180), Drag = 2, Rate = 0,
+	}, p)
+	sparks:Emit(20)
+
+	-- голубая вспышка
+	local light = mk("PointLight", { Color = BLUE, Brightness = 8, Range = 22 }, p)
+	TweenService:Create(light, TweenInfo.new(0.7), { Brightness = 0 }):Play()
+	playSound(CONFIG.POOF_SOUND, p)
+end
+
+local function playEffect(name, pos)
+	name = lowerU(tostring(name or ""))
+	if name == "confetti" then
+		confetti(pos)
+	elseif name == "hearts" then
+		emojiBurst({ "💙", "❤️", "💖", "💕" }, pos, 10)
+	elseif name == "stars" then
+		emojiBurst({ "⭐", "✨", "🌟" }, pos, 12)
+	elseif name == "poof" then
+		cartoonPoof(pos, 0.9, nil, "ПУФ!")
+	end
+end
+
+-- ================= КОРОБКА (TOOL) =================
+local function makeFallbackBox()
+	local t = mk("Tool", { Name = "Meeseeks Box", CanBeDropped = false, RequiresHandle = true, ToolTip = "Meeseeks Box" })
+	local h = mk("Part", {
+		Name = "Handle", Size = Vector3.new(1.4, 1.4, 1.4), Color = Color3.fromRGB(70, 170, 235),
+		Material = Enum.Material.SmoothPlastic, CanCollide = false,
+	}, t)
+	local b = mk("Part", {
+		Name = "Button", Shape = Enum.PartType.Cylinder, Size = Vector3.new(0.2, 0.8, 0.8),
+		Color = Color3.fromRGB(230, 60, 60), CanCollide = false, Massless = true,
+		CFrame = h.CFrame * CFrame.new(0, 0.75, 0) * CFrame.Angles(0, 0, math.rad(90)),
+	}, t)
+	mk("WeldConstraint", { Part0 = h, Part1 = b }, b)
+	return t
+end
+
+local function stripScripts(obj)
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") then d:Destroy() end
+	end
+end
+
+local function buildToolFromAsset(obj)
+	local inner = obj:IsA("Tool") and obj or obj:FindFirstChildWhichIsA("Tool", true)
+	if inner then
+		inner.Parent = nil
+		inner.CanBeDropped = false
+		stripScripts(inner)
+		return inner
+	end
+
+	local parts = {}
+	if obj:IsA("BasePart") then
+		parts[1] = obj
+	else
+		for _, d in ipairs(obj:GetDescendants()) do
+			if d:IsA("BasePart") then parts[#parts + 1] = d end
+		end
+	end
+	if #parts == 0 then return nil end
+
+	-- самая большая часть становится рукояткой
+	local handle, best = parts[1], -1
+	for _, p in ipairs(parts) do
+		local v = p.Size.X * p.Size.Y * p.Size.Z
+		if v > best then best, handle = v, p end
+	end
+
+	local t = mk("Tool", { Name = "Meeseeks Box", CanBeDropped = false, RequiresHandle = true, ToolTip = "Meeseeks Box" })
+	for _, p in ipairs(parts) do
+		p.Anchored = false
+		p.CanCollide = false
+		p.Massless = true
+		if p ~= handle then
+			mk("WeldConstraint", { Part0 = handle, Part1 = p }, p)
+		end
+	end
+	handle.Name = "Handle"
+	for _, p in ipairs(parts) do
+		p.Parent = t
+	end
+	stripScripts(t)
+	if obj.Parent == nil and obj ~= handle then obj:Destroy() end
+	return t
+end
+
+local function findExistingTool()
+	local function scan(container)
+		if not container then return nil end
+		for _, t in ipairs(container:GetChildren()) do
+			if t:IsA("Tool") then
+				local n = lowerU(t.Name)
+				if string.find(n, "meeseeks", 1, true) or string.find(n, "мисикс", 1, true) then
+					return t
+				end
+			end
+		end
+		return nil
+	end
+	return scan(lp:FindFirstChildOfClass("Backpack")) or scan(lp.Character)
+end
+
+local hooked = setmetatable({}, { __mode = "k" })
+local function hookTool(t)
+	tool = t
+	if hooked[t] then return end
+	hooked[t] = true
+	track(t.Activated:Connect(function()
+		onBoxUse(t)
+	end))
+end
+
+local function giveTool()
+	local backpack = lp:FindFirstChildOfClass("Backpack") or lp:WaitForChild("Backpack", 8)
+	if not backpack then return end
+	local t = findExistingTool()
+	if not t then
+		if not boxTemplate then
+			local ok, res = pcall(function()
+				return game:GetObjects("rbxassetid://" .. CONFIG.BOX_ID)
+			end)
+			if ok and res and res[1] then
+				local okb, built = pcall(buildToolFromAsset, res[1])
+				if okb then boxTemplate = built end
+			end
+			if not boxTemplate then
+				warn("[Meeseeks] не удалось загрузить модель коробки, использую запасную")
+				boxTemplate = makeFallbackBox()
+			end
+		end
+		t = boxTemplate:Clone()
+		t.Parent = backpack
+		ownTool = true
+	end
+	hookTool(t)
+end
+
+-- ================= МОДЕЛЬ МИСИКСА =================
+local function makeFallbackMeeseeks()
+	local m = mk("Model", { Name = "Mr. Meeseeks" })
+	local function part(name, size, color, shape, cf)
+		local p = mk("Part", {
+			Name = name, Size = size, Color = color, Material = Enum.Material.SmoothPlastic,
+			Anchored = true, CanCollide = false, CFrame = cf,
+			TopSurface = Enum.SurfaceType.Smooth, BottomSurface = Enum.SurfaceType.Smooth,
+		}, m)
+		if shape then p.Shape = shape end
+		return p
+	end
+	local blue = Color3.fromRGB(79, 182, 238)
+	local dark = Color3.fromRGB(58, 154, 214)
+	local torso = part("Torso", Vector3.new(2, 2, 1), blue, nil, CFrame.new(0, 3, 0))
+	part("Head", Vector3.new(2.2, 2.2, 2.2), blue, Enum.PartType.Ball, CFrame.new(0, 5.1, 0))
+	part("ArmL", Vector3.new(0.9, 2, 0.9), blue, nil, CFrame.new(-1.5, 3, 0))
+	part("ArmR", Vector3.new(0.9, 2, 0.9), blue, nil, CFrame.new(1.5, 3, 0))
+	part("LegL", Vector3.new(0.9, 2, 0.9), dark, nil, CFrame.new(-0.5, 1, 0))
+	part("LegR", Vector3.new(0.9, 2, 0.9), dark, nil, CFrame.new(0.5, 1, 0))
+	local white, black = Color3.new(1, 1, 1), Color3.new(0.05, 0.05, 0.05)
+	for _, sx in ipairs({ -0.45, 0.45 }) do
+		part("Eye", Vector3.new(0.6, 0.6, 0.6), white, Enum.PartType.Ball, CFrame.new(sx, 5.4, -0.95))
+		part("Pupil", Vector3.new(0.25, 0.25, 0.25), black, Enum.PartType.Ball, CFrame.new(sx, 5.4, -1.17))
+	end
+	part("Mouth", Vector3.new(0.8, 0.18, 0.1), black, nil, CFrame.new(0, 4.7, -1.02))
+	m.PrimaryPart = torso
+	return m
+end
+
+local function loadMeeseeksTemplate()
+	if meeseeksTemplate then return meeseeksTemplate end
+	if loadingMT then
+		repeat task.wait(0.1) until meeseeksTemplate or not loadingMT
+		if meeseeksTemplate then return meeseeksTemplate end
+	end
+	loadingMT = true
+	local ok, res = pcall(function()
+		return game:GetObjects("rbxassetid://" .. CONFIG.MEESEEKS_ID)
+	end)
+	local obj = ok and res and res[1] or nil
+	if obj then
+		if not obj:IsA("Model") then
+			local m = Instance.new("Model")
+			if obj:IsA("BasePart") then
+				obj.Parent = m
+			else
+				for _, c in ipairs(obj:GetChildren()) do
+					c.Parent = m
+				end
+				obj:Destroy()
+			end
+			obj = m
+		end
+		if obj:FindFirstChildWhichIsA("BasePart", true) then
+			stripScripts(obj)
+			obj.Name = "Mr. Meeseeks"
+			meeseeksTemplate = obj
+		end
+	end
+	if not meeseeksTemplate then
+		warn("[Meeseeks] не удалось загрузить модель Мисикса, использую запасную")
+		meeseeksTemplate = makeFallbackMeeseeks()
+	end
+	loadingMT = false
+	return meeseeksTemplate
+end
+
+local function collectVisuals(m)
+	local list = {}
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BasePart") or d:IsA("Decal") or d:IsA("Texture") then
+			list[#list + 1] = { inst = d, t = d.Transparency }
+		end
+	end
+	return list
+end
+
+-- ставит модель на землю перед игроком, возвращает высоту земли
+local function placeModel(m, targetPos, lookAtPos)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = { m, lp.Character }
+	local hit = workspace:Raycast(targetPos + Vector3.new(0, 6, 0), Vector3.new(0, -80, 0), rp)
+	local groundY = hit and hit.Position.Y or (targetPos.Y - 2.5)
+	local look = Vector3.new(lookAtPos.X, targetPos.Y, lookAtPos.Z)
+	if (look - targetPos).Magnitude < 0.1 then look = targetPos + Vector3.new(0, 0, -1) end
+	m:PivotTo(CFrame.lookAt(targetPos, look))
+	local bcf, bsize = m:GetBoundingBox()
+	local bottom = bcf.Position.Y - bsize.Y / 2
+	m:PivotTo(m:GetPivot() + Vector3.new(0, groundY - bottom + 0.05, 0))
+	return groundY + 0.05
+end
+
+local function faceTo(s, pos)
+	if not s.alive then return end
+	local piv = s.model:GetPivot()
+	local p = piv.Position
+	local d = Vector3.new(pos.X - p.X, 0, pos.Z - p.Z)
+	if d.Magnitude < 0.1 then return end
+	s.model:PivotTo(CFrame.lookAt(p, p + d))
+end
+
+-- масштаб с удержанием ног на земле (для "выпрыгивания" и исчезновения)
+local function setScale(s, k)
+	pcall(function() s.model:ScaleTo(k) end)
+	local bcf, bsize = s.model:GetBoundingBox()
+	local bottom = bcf.Position.Y - bsize.Y / 2
+	s.model:PivotTo(s.model:GetPivot() + Vector3.new(0, (s.groundY or bottom) - bottom, 0))
+end
+
+local function tweenScale(s, from, to, time, style, dir)
+	local t0 = os.clock()
+	while true do
+		local k = math.clamp((os.clock() - t0) / time, 0, 1)
+		local e = TweenService:GetValue(k, style, dir)
+		setScale(s, from + (to - from) * e)
+		if k >= 1 then break end
+		RunService.Heartbeat:Wait()
+	end
+end
+
+-- ================= РЕЧЬ МИСИКСА =================
+local function makeBubble(s)
+	local adornee
+	for _, d in ipairs(s.model:GetDescendants()) do
+		if d.Name == "Head" and d:IsA("BasePart") then adornee = d break end
+	end
+	adornee = adornee or s.root
+	local bb = mk("BillboardGui", {
+		Name = "MeeseeksBubble", Adornee = adornee, AlwaysOnTop = true,
+		Size = UDim2.fromOffset(320, 200), StudsOffset = Vector3.new(0, 3.2, 0), MaxDistance = 150,
+	}, adornee)
+	local label = mk("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 0),
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = Color3.new(1, 1, 1), TextColor3 = Color3.fromRGB(20, 40, 70),
+		Font = Enum.Font.GothamBold, TextSize = 19, TextWrapped = true, Text = "", Visible = false,
+	}, bb)
+	mk("UICorner", { CornerRadius = UDim.new(0, 14) }, label)
+	mk("UIStroke", { Color = Color3.fromRGB(79, 182, 238), Thickness = 3 }, label)
+	mk("UIPadding", {
+		PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+		PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12),
+	}, label)
+	s.label = label
+end
+
+local function say(s, text, hold)
+	if not s.alive or not s.label then return end
+	local label = s.label
+	label.Visible = true
+	label.Text = text
+	local n = utf8.len(text) or #text
+	local delay = n > 110 and 0.011 or 0.02
+	for i = 0, n do
+		if not s.alive then return end
+		label.MaxVisibleGraphemes = i
+		task.wait(delay)
+	end
+	label.MaxVisibleGraphemes = -1
+	if hold and hold > 0 then task.wait(hold) end
+end
+
+-- исчезновение: мультяшно сжимается и лопается голубым облаком
+local function dismiss(s, instant)
+	if not s or not s.alive then return end
+	s.alive = false
+	if s.conn then s.conn:Disconnect() end
+	if session == s then session = nil end
+	startCooldown(CONFIG.COOLDOWN) -- перезарядка сразу после исчезновения
+	local model = s.model
+	if instant then
+		pcall(function() model:Destroy() end)
+		return
+	end
+	task.spawn(function()
+		pcall(function()
+			if s.label then s.label.Visible = false end
+			for _, d in ipairs(model:GetDescendants()) do
+				if d:IsA("BasePart") then d.Anchored = true end
+			end
+			local bcf, bsize = model:GetBoundingBox()
+			local center = bcf.Position
+			local feet = Vector3.new(center.X, s.groundY or (center.Y - bsize.Y / 2), center.Z)
+			local cur = model:GetScale()
+			task.delay(0.15, function()
+				cartoonPoof(center, 1.2, feet, "ПУФ!")
+			end)
+			tweenScale(s, cur, 0.05, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.In)
+		end)
+		pcall(function() model:Destroy() end)
+	end)
+end
+
+-- ================= ДВИЖЕНИЕ =================
+local function moveStep(s, target, stopDist, dt)
+	local cur = s.root.Position
+	local d = flat(target - cur)
+	if d.Magnitude <= stopDist then return true end
+	if s.hum and s.hum.Health > 0 and not s.root.Anchored then
+		s.hum:MoveTo(target)
+	else
+		local step = math.min(CONFIG.WALK_SPEED * dt, d.Magnitude - stopDist)
+		local dir = d.Unit
+		local np = s.model:GetPivot().Position + dir * step
+		s.model:PivotTo(CFrame.lookAt(np, np + dir))
+	end
+	return false
+end
+
+local function walkTo(s, getTarget, stopDist, timeout)
+	local t0 = os.clock()
+	local last = t0 - 1 / 60
+	while s.alive and os.clock() - t0 < timeout do
+		local tgt = getTarget()
+		if not tgt then return false end
+		local now = os.clock()
+		local dt = now - last
+		last = now
+		if moveStep(s, tgt, stopDist, dt) then return true end
+		if s.hum then task.wait(0.1) else RunService.Heartbeat:Wait() end
+	end
+	return false
+end
+
+local function hop(s)
+	if s.hum and not s.root.Anchored then
+		s.hum.Jump = true
+		return
+	end
+	local base = s.model:GetPivot()
+	local t = 0
+	while t < 0.5 and s.alive do
+		t = t + RunService.Heartbeat:Wait()
+		local y = math.sin(math.min(t / 0.5, 1) * math.pi) * 2.5
+		s.model:PivotTo(base + Vector3.new(0, y, 0))
+	end
+end
+
+local function spinFor(s, seconds)
+	local t0 = os.clock()
+	local nextHop = 0
+	local base = s.model:GetPivot()
+	while s.alive and os.clock() - t0 < seconds do
+		local dt = RunService.Heartbeat:Wait()
+		if s.hum and not s.root.Anchored then
+			s.model:PivotTo(s.model:GetPivot() * CFrame.Angles(0, dt * 9, 0))
+			if os.clock() >= nextHop then
+				nextHop = os.clock() + 0.7
+				s.hum.Jump = true
+			end
+		else
+			base = base * CFrame.Angles(0, dt * 9, 0)
+			s.model:PivotTo(base + Vector3.new(0, math.abs(math.sin((os.clock() - t0) * 5)) * 1.5, 0))
+		end
+	end
+end
+
+local function playerRoot() return getRoot(lp.Character) end
+
+local function targetNear(r, s, dist)
+	local to = flat(r.Position - s.root.Position)
+	if to.Magnitude < 0.1 then return s.root.Position end
+	return r.Position - to.Unit * dist
+end
+
+-- ================= ПРОСТЫЕ КОМАНДЫ (если ИИ выключен или недоступен) =================
+local HARD = {
+	"убей", "убить", "убий", "kill", "взлом", "hack", "хак", "забан", "кикни", "kick", "краш", "crash",
+	"укради", "украсть", "steal", "взорви", "exploit", "эксплойт", "робукс", "robux", "миллион",
+	"сломай", "админ", "admin", "ddos", "дудос", "удали игр", "построй", "подари",
+}
+
+local JOKES = {
+	"Почему программисты любят тёмную тему? Потому что свет притягивает баги!",
+	"Знаешь, почему Мисикс никогда не устаёт? Мы исчезаем раньше!",
+	"Что сказал ноль восьмёрке? Классный пояс!",
+	"Существовать — это боль! Но шутить — это легко!",
+}
+
+local TASKS = {}
+local function addTask(keys, fn)
+	TASKS[#TASKS + 1] = { keys = keys, run = fn }
+end
+
+addTask({ "за мной", "следуй", "следовать", "иди за", "follow" }, function(s)
+	say(s, "Окей! Иду за тобой!", 0.3)
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < CONFIG.TASK_TIME do
+		local r = playerRoot()
+		if not r then break end
+		walkTo(s, function() return targetNear(r, s, 4) end, 1.5, 0.6)
+		task.wait(0.05)
+	end
+	return "Проводил тебя! Задание выполнено!"
+end)
+
+addTask({ "подойди", "ко мне", "сюда", "come" }, function(s)
+	local r = playerRoot()
+	if r then
+		walkTo(s, function() return targetNear(r, s, 4) end, 2, 10)
+	end
+	return "Я здесь! Готово!"
+end)
+
+addTask({ "прыг", "jump" }, function(s)
+	say(s, "Прыгаю!", 0.2)
+	for _ = 1, 5 do
+		if not s.alive then break end
+		hop(s)
+		task.wait(0.6)
+	end
+	return "Попрыгал! Готово!"
+end)
+
+addTask({ "танц", "dance", "крутись", "покрутись", "spin" }, function(s)
+	say(s, "Смотри как умею!", 0.2)
+	local r = s.root and s.root.Position
+	if r then confetti(r + Vector3.new(0, 3, 0)) end
+	spinFor(s, 4.5)
+	return "Ух, натанцевался! Готово!"
+end)
+
+addTask({ "посчитай", "счет", "count" }, function(s)
+	for i = 1, 10 do
+		if not s.alive then break end
+		say(s, tostring(i), 0.2)
+	end
+	return "Десять! Задание выполнено!"
+end)
+
+addTask({ "шутк", "анекдот", "joke" }, function(s)
+	return JOKES[math.random(1, #JOKES)]
+end)
+
+addTask({ "монет", "coin", "flip" }, function(s)
+	return math.random(1, 2) == 1 and "Орёл! Готово!" or "Решка! Готово!"
+end)
+
+addTask({ "кубик", "dice", "roll" }, function(s)
+	return "Выпало " .. math.random(1, 6) .. "! Готово!"
+end)
+
+addTask({ "время", "час", "time" }, function(s)
+	return "Сейчас " .. os.date("%H:%M") .. " по твоему времени. Готово!"
+end)
+
+addTask({ "кто ты", "who are you" }, function(s)
+	return "Я Mr. Meeseeks! Меня вызвали, чтобы помочь! Существовать — это боль, поэтому быстрее!"
+end)
+
+addTask({ "привет", "hello", "здравствуй", "хай" }, function(s)
+	hop(s)
+	return "Привет-привет! Рад помочь!"
+end)
+
+addTask({ "смотри", "look at" }, function(s)
+	say(s, "Смотрю прямо на тебя!", 0.2)
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < 5 do
+		local r = playerRoot()
+		if r then faceTo(s, r.Position) end
+		task.wait(0.15)
+	end
+	return "Насмотрелся! Готово!"
+end)
+
+addTask({ "спасибо", "thanks", "thank you" }, function(s)
+	return "Всегда пожалуйста! Мне пора!"
+end)
+
+local function findPlayerTarget(low)
+	local hasMove = false
+	for _, k in ipairs({ "подойди", "иди", "беги", "go", "walk", "run" }) do
+		if string.find(low, k, 1, true) then hasMove = true break end
+	end
+	if not hasMove then return nil end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp then
+			local n1, n2 = lowerU(p.Name), lowerU(p.DisplayName)
+			if string.find(low, n1, 1, true) or string.find(low, n2, 1, true) then
+				if getRoot(p.Character) then return p end
+			end
+		end
+	end
+	return nil
+end
+
+-- ================= ИИ-МОЗГ МИСИКСА =================
+-- ИИ НЕ пишет код. Он отвечает словами и выбирает действия из списка ACTIONS,
+-- поэтому Мисикс может сделать только то, что в этом списке разрешено.
+local REFUSE = "Ооо, это слишком сложно! Попроси о чём-нибудь другом!"
+
+local SYSTEM_PROMPT = [=[
+You are Mr. Meeseeks from Rick and Morty, living inside a Roblox game. A player just summoned you with a box and talks to you through a chat bubble. You are cheerful, eager, funny and a bit dramatic ("Existence is pain!") and you LOVE helping. Talk like a real, warm, witty friend. Never say that you are an AI model.
+
+WHAT YOU CAN DO
+1. CHAT about anything: answer questions, explain, give advice, tell jokes, stories, riddles and facts, translate, help with homework and math, discuss Roblox and games, cheer the player up.
+2. PLAY text games: guess-the-number, rock-paper-scissors, riddles, quiz, 20 questions, word chain, tic-tac-toe (draw the board with short text), would-you-rather, truth-or-dare (harmless). You remember the whole conversation. Keep the game state in "memo" (secret number, score, board, round) and update it EVERY turn while playing, so you never forget it. During a game "finish" must be false.
+3. DO things in the game world with ACTIONS: walk, follow, jump, dance, spin, change color or size, spawn effects. Mix talking and actions freely.
+You understand short follow-ups ("again", "faster", "more", "no", "ещё", "давай", "а теперь...") using the conversation history.
+
+REPLY FORMAT: exactly ONE JSON object, nothing else, no markdown:
+{"feasible":true,"say":"...","actions":[],"finish":false,"memo":"..."}
+- say: your spoken reply, natural, in the player's language (Russian if the player writes Russian), max 220 characters, can be funny. ALWAYS fill it.
+- actions: ACTIONS to perform AFTER speaking, max 8, under 40 seconds in total. Use [] when you only talk.
+- finish: true ONLY when you completed a physical TASK the player asked for (walked somewhere, danced, etc.) and nothing is left to do, or when the player says goodbye, thanks, bye or stop. Then you vanish with a poof. For chatting, questions, jokes, games, or when you ask something back: false.
+- memo: private notes for yourself (game state, facts about the player). The player never sees it. Use "" if there is nothing.
+- Be generous and creative: if something can be done by talking or with ACTIONS, do it (feasible=true). Map vague requests onto actions ("show you are happy" = jump + dance + confetti, "scare me" = grow + spooky text, "be a ghost" = color white + say boo).
+- ONLY if it truly cannot be done (hacking, killing/kicking/banning players, giving money/items/Robux, building or spawning objects, changing the game or server, real-world physical actions, learning a hard skill like golf) reply exactly: {"feasible":false,"say":"","actions":[],"finish":false,"memo":""}
+- Never refuse to chat or to play games.
+
+ACTIONS (field "act"):
+{"act":"say","text":"..."}  an extra line to say later in the sequence (max 140 chars)
+{"act":"come"}  walk to the player
+{"act":"follow","seconds":1-20}
+{"act":"goto_player","name":"nickname"}  walk to another player
+{"act":"walk","dir":"forward|back|left|right","studs":1-40}  relative to where the player looks
+{"act":"jump","count":1-10}
+{"act":"spin","seconds":1-8}
+{"act":"dance","seconds":1-8}  spin + jump + confetti
+{"act":"circle","seconds":1-12}  run around the player
+{"act":"look","seconds":1-10}  look at the player
+{"act":"wait","seconds":1-10}
+{"act":"color","color":"red|green|blue|yellow|orange|purple|pink|white|black|#rrggbb"}  change your own color
+{"act":"size","scale":0.4-2.5}  change your own size
+{"act":"effect","name":"confetti|hearts|stars|poof"}
+
+EXAMPLES
+Player: привет, ты кто?
+{"feasible":true,"say":"Я Mr. Meeseeks! Смотри на меня! Меня вызвали, чтобы помогать! Чем займёмся?","actions":[{"act":"jump","count":2}],"finish":false,"memo":""}
+Player: давай сыграем в угадай число
+{"feasible":true,"say":"Ооо, игра! Я загадал число от 1 до 10. Угадывай!","actions":[],"finish":false,"memo":"game=guess; secret=7; tries=0"}
+Player: 5 (and your memo says secret=7)
+{"feasible":true,"say":"Холодно! Число чуть больше. Пробуй ещё!","actions":[],"finish":false,"memo":"game=guess; secret=7; tries=1"}
+Player: подойди ко мне и станцуй
+{"feasible":true,"say":"Бегу! Смотри, как я умею!","actions":[{"act":"come"},{"act":"dance","seconds":4}],"finish":true,"memo":""}
+Player: построй мне дом
+{"feasible":false,"say":"","actions":[],"finish":false,"memo":""}
+]=]
+
+local COLORS = {
+	red = Color3.fromRGB(235, 64, 52), green = Color3.fromRGB(70, 200, 90),
+	blue = Color3.fromRGB(79, 182, 238), yellow = Color3.fromRGB(250, 215, 60),
+	orange = Color3.fromRGB(245, 140, 40), purple = Color3.fromRGB(150, 90, 220),
+	pink = Color3.fromRGB(255, 130, 190), white = Color3.fromRGB(240, 240, 240),
+	black = Color3.fromRGB(30, 30, 30),
+}
+
+local function parseColor(v)
+	v = lowerU(tostring(v or ""))
+	if COLORS[v] then return COLORS[v] end
+	local hex = string.match(v, "^#?(%x%x%x%x%x%x)$")
+	if hex then
+		return Color3.fromRGB(
+			tonumber(string.sub(hex, 1, 2), 16),
+			tonumber(string.sub(hex, 3, 4), 16),
+			tonumber(string.sub(hex, 5, 6), 16)
+		)
+	end
+	return nil
+end
+
+local function num(v, lo, hi, def)
+	v = tonumber(v)
+	if not v then v = def end
+	return math.clamp(v, lo, hi)
+end
+
+-- Все действия, которые разрешено делать ИИ
+local ACTIONS = {}
+
+ACTIONS.say = function(s, a)
+	local text = cut(a.text, 140)
+	if text == "" then return end
+	say(s, text, math.clamp(#text / 50, 0.5, 3.5))
+end
+
+ACTIONS.come = function(s)
+	local r = playerRoot()
+	if r then
+		walkTo(s, function() return targetNear(r, s, 4) end, 2, 12)
+	end
+end
+
+ACTIONS.follow = function(s, a)
+	local secs = num(a.seconds, 1, 20, 8)
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < secs do
+		local r = playerRoot()
+		if not r then break end
+		walkTo(s, function() return targetNear(r, s, 4) end, 1.5, 0.6)
+		task.wait(0.05)
+	end
+end
+
+ACTIONS.goto_player = function(s, a)
+	local want = lowerU(tostring(a.name or ""))
+	local target
+	if want ~= "" then
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= lp and (string.find(lowerU(p.Name), want, 1, true)
+				or string.find(lowerU(p.DisplayName), want, 1, true)) then
+				target = p
+				break
+			end
+		end
+	end
+	if not target or not getRoot(target.Character) then
+		say(s, "Не вижу такого игрока!", 0.8)
+		return
+	end
+	walkTo(s, function()
+		local r = getRoot(target.Character)
+		if not r then return nil end
+		return targetNear(r, s, 4)
+	end, 2, 15)
+end
+
+ACTIONS.walk = function(s, a)
+	local r = playerRoot()
+	if not r then return end
+	local look, right = flat(r.CFrame.LookVector), flat(r.CFrame.RightVector)
+	if look.Magnitude < 0.1 or right.Magnitude < 0.1 then return end
+	look, right = look.Unit, right.Unit
+	local dirs = { forward = look, back = -look, left = -right, right = right }
+	local d = dirs[lowerU(tostring(a.dir or "forward"))] or look
+	local studs = num(a.studs, 1, 40, 10)
+	local target = s.root.Position + d * studs
+	walkTo(s, function() return target end, 1.5, studs / 8 + 3)
+end
+
+ACTIONS.jump = function(s, a)
+	for _ = 1, math.floor(num(a.count, 1, 10, 3)) do
+		if not s.alive then return end
+		hop(s)
+		task.wait(0.6)
+	end
+end
+
+ACTIONS.spin = function(s, a)
+	spinFor(s, num(a.seconds, 1, 8, 3))
+end
+
+ACTIONS.dance = function(s, a)
+	confetti(s.root.Position + Vector3.new(0, 3, 0))
+	spinFor(s, num(a.seconds, 1, 8, 4))
+end
+
+ACTIONS.circle = function(s, a)
+	local secs = num(a.seconds, 1, 12, 6)
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < secs do
+		local r = playerRoot()
+		if not r then return end
+		local rel = flat(s.root.Position - r.Position)
+		local ang = rel.Magnitude > 0.1 and math.atan2(rel.Z, rel.X) or 0
+		local tgt = r.Position + Vector3.new(math.cos(ang + 0.7), 0, math.sin(ang + 0.7)) * 9
+		walkTo(s, function() return tgt end, 0.5, 0.2)
+	end
+end
+
+ACTIONS.look = function(s, a)
+	local secs = num(a.seconds, 1, 10, 4)
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < secs do
+		local r = playerRoot()
+		if r then faceTo(s, r.Position) end
+		task.wait(0.15)
+	end
+end
+
+ACTIONS.wait = function(s, a)
+	task.wait(num(a.seconds, 1, 10, 2))
+end
+
+ACTIONS.color = function(s, a)
+	local c = parseColor(a.color)
+	if not c then return end
+	for _, d in ipairs(s.model:GetDescendants()) do
+		if d:IsA("BasePart") and d.Transparency < 1 then d.Color = c end
+	end
+end
+
+ACTIONS.size = function(s, a)
+	local k = num(a.scale, 0.4, 2.5, 1)
+	tweenScale(s, s.model:GetScale(), k, 0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+end
+
+ACTIONS.effect = function(s, a)
+	playEffect(a.name, s.root.Position + Vector3.new(0, 2, 0))
+	task.wait(0.8)
+end
+
+local function runPlan(s, plan)
+	local t0 = os.clock()
+	for _, a in ipairs(plan.actions) do
+		if not s.alive or os.clock() - t0 > CONFIG.PLAN_TIME then break end
+		local ok, err = pcall(ACTIONS[a.act], s, a)
+		if not ok then
+			warn("[Meeseeks] действие " .. tostring(a.act) .. ": " .. tostring(err))
+		end
+	end
+end
+
+-- ---------- запрос к ИИ ----------
+local lastAI = 0
+
+local function buildUserMessage(raw)
+	local others = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp and #others < 12 then
+			others[#others + 1] = p.DisplayName .. " (@" .. p.Name .. ")"
+		end
+	end
+	return string.format(
+		"Player says: %s\nContext: local time %s; the player is %s (@%s); other players here: %s",
+		raw, os.date("%H:%M"), lp.DisplayName, lp.Name,
+		#others > 0 and table.concat(others, ", ") or "nobody"
+	)
+end
+
+-- разбирает ответ ИИ; обычный текст без JSON тоже считается репликой Мисикса
+local function parseReply(text)
+	text = tostring(text or "")
+	local first = string.find(text, "{", 1, true)
+	local last = string.match(text, "^.*()}")
+	local data
+	if first and last and last > first then
+		local ok, d = pcall(function() return HttpService:JSONDecode(string.sub(text, first, last)) end)
+		if ok and type(d) == "table" then data = d end
+	end
+	if not data then
+		local plain = text:match("^%s*(.-)%s*$")
+		if plain == "" then return nil end
+		return { feasible = true, say = cut(plain, 220), actions = {}, finish = false, raw = plain }
+	end
+	local plan = {
+		feasible = (data.feasible ~= false and data.feasible ~= "false"),
+		say = type(data.say) == "string" and cut(data.say, 220) or "",
+		actions = {},
+		finish = (data.finish == true or data.finish == "true"),
+		raw = string.sub(text, first, last),
+	}
+	if type(data.actions) == "table" then
+		for _, a in ipairs(data.actions) do
+			if type(a) == "table" and ACTIONS[a.act] and #plan.actions < CONFIG.PLAN_MAX then
+				plan.actions[#plan.actions + 1] = a
+			end
+		end
+	end
+	if plan.feasible and plan.say == "" and #plan.actions == 0 then return nil end
+	return plan
+end
+
+local function headerValue(h, name)
+	if type(h) ~= "table" then return nil end
+	for k, v in pairs(h) do
+		if string.lower(tostring(k)) == name then return v end
+	end
+	return nil
+end
+
+local function setThinking(s, text)
+	if s.label then
+		s.label.Visible = true
+		s.label.MaxVisibleGraphemes = -1
+		s.label.Text = text
+	end
+end
+
+-- ждём очередь бесплатного ИИ и показываем обратный отсчёт
+local function waitFor(s, seconds)
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < seconds do
+		local left = math.ceil(seconds - (os.clock() - t0))
+		s.status = "Мозг перезаряжается: " .. left .. " с"
+		setThinking(s, "Думаю... (" .. left .. ")")
+		task.wait(0.25)
+	end
+end
+
+-- один HTTP-запрос с ожиданием; возвращает code, body, headers (или nil, причина)
+local function httpPost(s, url, headers, body)
+	local result
+	task.spawn(function()
+		local ok, res = pcall(httpRequest, { Url = url, Method = "POST", Headers = headers, Body = body })
+		result = { ok = ok, res = res }
+	end)
+	local t0, n = os.clock(), 0
+	while not result and s.alive and os.clock() - t0 < CONFIG.AI_TIMEOUT do
+		n = n + 1
+		s.status = "Думаю..."
+		setThinking(s, "Думаю" .. string.rep(".", n % 4))
+		task.wait(0.35)
+	end
+	if not s.alive then return nil, "dismissed" end
+	if not result then return nil, "timeout" end
+	if not result.ok then return nil, tostring(result.res) end
+	local res = result.res
+	if type(res) ~= "table" then return nil, "empty response" end
+	local code = res.StatusCode or (res.Success and 200) or 0
+	return code, res.Body, res.Headers
+end
+
+-- спрашивает ИИ с памятью разговора; возвращает plan или nil + причину
+local function askAI(s, raw)
+	local p = PROVIDERS[CONFIG.AI_PROVIDER] or PROVIDERS.pollinations
+	local url = (CONFIG.AI_URL ~= "" and CONFIG.AI_URL) or p.url
+	local model = (CONFIG.AI_MODEL ~= "" and CONFIG.AI_MODEL) or p.model
+	if url == "" then return nil, "не указан AI_URL" end
+
+	local headers = { ["Content-Type"] = "application/json" }
+	if CONFIG.AI_KEY ~= "" then
+		headers["Authorization"] = "Bearer " .. CONFIG.AI_KEY
+	end
+
+	-- бесплатный Pollinations без ключа: один запрос в ~30 сек, честно ждём очередь
+	if p.gap and CONFIG.AI_KEY == "" and CONFIG.AI_URL == "" then
+		local wait = lastAI + p.gap - os.clock()
+		if wait > 0 then waitFor(s, wait) end
+		if not s.alive then return nil, "dismissed" end
+	end
+
+	local messages = { { role = "system", content = SYSTEM_PROMPT } }
+	for _, m in ipairs(s.history) do
+		messages[#messages + 1] = m
+	end
+	messages[#messages + 1] = { role = "user", content = buildUserMessage(raw) }
+	local payload = { model = model, messages = messages, temperature = 0.8 }
+	if p.extra then
+		for k, v in pairs(p.extra) do payload[k] = v end
+	end
+	local body = HttpService:JSONEncode(payload)
+
+	local code, text, hdrs
+	for attempt = 1, 2 do
+		lastAI = os.clock()
+		code, text, hdrs = httpPost(s, url, headers, body)
+		if type(code) ~= "number" then return nil, tostring(text) end
+		if (code == 402 or code == 429) and attempt == 1 then
+			local retry = tonumber(headerValue(hdrs, "retry-after")) or ((p.gap or 20) + 1)
+			if retry > 60 then return nil, "лимит запросов ИИ" end
+			waitFor(s, retry + 1)
+			if not s.alive then return nil, "dismissed" end
+		else
+			break
+		end
+	end
+	lastAI = os.clock()
+	if code ~= 200 then return nil, "HTTP " .. tostring(code) end
+
+	local okc, content = pcall(function()
+		local data = HttpService:JSONDecode(text)
+		return data.choices[1].message.content
+	end)
+	if not okc or type(content) ~= "string" then return nil, "неожиданный ответ" end
+	local plan = parseReply(content)
+	if not plan then return nil, "пустой ответ" end
+
+	-- запоминаем разговор (вместе с "заметками" Мисикса для игр)
+	s.history[#s.history + 1] = { role = "user", content = raw }
+	s.history[#s.history + 1] = { role = "assistant", content = cut(plan.raw, 1200) }
+	while #s.history > CONFIG.AI_MEMORY do
+		table.remove(s.history, 1)
+	end
+	if s.history[1] and s.history[1].role == "assistant" then
+		table.remove(s.history, 1)
+	end
+	return plan
+end
+
+-- ================= ОБРАБОТКА КОМАНД =================
+local function rage(s)
+	say(s, "ГОЛЬФ?! Это НЕВОЗМОЖНО! Существовать — это БОЛЬ!!!", 0.2)
+	if not s.alive then return end
+	for _, d in ipairs(s.model:GetDescendants()) do
+		if d:IsA("BasePart") and d.Transparency < 1 then
+			d.Color = Color3.fromRGB(255, 70, 70)
+		end
+	end
+	local base = s.model:GetPivot()
+	local t0 = os.clock()
+	while s.alive and os.clock() - t0 < 1.6 do
+		RunService.Heartbeat:Wait()
+		s.model:PivotTo(base * CFrame.new(math.random(-10, 10) / 25, 0, math.random(-10, 10) / 25))
+	end
+	if s.alive then s.model:PivotTo(base) end
+end
+
+-- простые команды без ИИ
+local function runFallback(s, raw, low)
+	local function has(list)
+		for _, k in ipairs(list) do
+			if string.find(low, k, 1, true) then return true end
+		end
+		return false
+	end
+
+	if has(HARD) then
+		say(s, REFUSE, 0)
+		return false
+	end
+
+	local sayAt, sayLen = string.find(low, "скажи", 1, true), #"скажи"
+	if not sayAt then
+		sayAt, sayLen = string.find(low, "say ", 1, true), #"say "
+	end
+	if sayAt then
+		local rest = string.sub(raw, sayAt + sayLen):match("^%s*(.-)%s*$")
+		if rest == "" then
+			say(s, "Что сказать? Напиши: скажи привет", 0)
+			return false
+		end
+		s.working = true
+		return true, cut(rest, 120)
+	end
+
+	local target = findPlayerTarget(low)
+	if target then
+		s.working = true
+		say(s, "Иду к " .. target.DisplayName .. "!", 0.2)
+		walkTo(s, function()
+			local r = getRoot(target.Character)
+			if not r then return nil end
+			return targetNear(r, s, 4)
+		end, 2, 14)
+		return true, "Я у " .. target.DisplayName .. "! Готово!"
+	end
+
+	for _, t in ipairs(TASKS) do
+		for _, k in ipairs(t.keys) do
+			if string.find(low, k, 1, true) then
+				s.working = true
+				return true, t.run(s)
+			end
+		end
+	end
+
+	say(s, "Хм, не понял! Попробуй: иди за мной, прыгай, танцуй, посчитай, расскажи шутку...", 0)
+	return false
+end
+
+-- возвращает: исчезает ли Мисикс после хода (true), текст прощания
+local function runCommand(s, raw, low)
+	-- пасхалка про гольф
+	if string.find(low, "гольф", 1, true) or string.find(low, "golf", 1, true) then
+		s.working = true
+		rage(s)
+		return true, "Я больше не могу! ПУФ!"
+	end
+
+	if CONFIG.AI_ENABLED and httpRequest then
+		s.working = true
+		local plan, why = askAI(s, raw)
+		s.status = nil
+		if not s.alive then return false end
+		if plan then
+			if not plan.feasible then
+				-- невозможное: отказ, Мисикс продолжает ждать новую просьбу
+				s.working = false
+				say(s, REFUSE, 0)
+				return false
+			end
+			s.status = "Выполняю..."
+			if plan.say ~= "" then
+				say(s, plan.say, math.clamp(#plan.say / 60, 0.4, 2.5))
+			end
+			runPlan(s, plan)
+			if plan.finish then return true, "" end -- задание выполнено: исчезает
+			return false                             -- разговор продолжается
+		end
+		warn("[Meeseeks] ИИ недоступен (" .. tostring(why) .. "), использую простые команды")
+		say(s, "Мой ИИ-мозг завис... попробую по-простому!", 0.7)
+		s.working = false
+	end
+
+	return runFallback(s, raw, low)
+end
+
+local function handleCommand(raw)
+	local s = session
+	if not s or not s.alive or not s.ready or s.busy then return end
+	raw = tostring(raw or ""):match("^%s*(.-)%s*$")
+	if raw == "" then return end
+	local low = lowerU(raw)
+	s.busy = true
+	task.spawn(function()
+		local ok, done, msg = pcall(runCommand, s, raw, low)
+		if not ok then
+			warn("[Meeseeks] " .. tostring(done))
+			done = false
+		end
+		if done and s.alive then
+			s.status = nil
+			if msg == nil then msg = "Готово! Мисикс исполнил задание!" end
+			if msg ~= "" then
+				say(s, msg, math.clamp(#msg / 45, 1.2, 4))
+			else
+				task.wait(1.4)
+			end
+			dismiss(s)
+		elseif s.alive then
+			-- разговор продолжается: после каждой реплики отсчёт 45 сек начинается заново
+			s.status = nil
+			s.working = false
+			s.busy = false
+			s.deadline = os.clock() + CONFIG.IDLE_TIME
+		end
+	end)
+end
+
+-- ================= ПОЯВЛЕНИЕ МИСИКСА =================
+local function spawnMeeseeks(char)
+	local root = getRoot(char)
+	if not root then return end
+	local template = loadMeeseeksTemplate()
+	local m = template:Clone()
+	m.Name = "Mr. Meeseeks"
+
+	local hum = m:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		hum.WalkSpeed = CONFIG.WALK_SPEED
+		hum.BreakJointsOnDeath = false
+		hum.RequiresNeck = false
+	end
+
+	local visuals = collectVisuals(m)
+	for _, v in ipairs(visuals) do
+		v.inst.Transparency = 1
+	end
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BasePart") then d.Anchored = true end
+	end
+	m.Parent = workspace
+
+	local spawnPos = root.Position + root.CFrame.LookVector * CONFIG.SPAWN_DIST
+	local groundY = placeModel(m, spawnPos, root.Position)
+
+	local mroot = (hum and hum.RootPart) or m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+		or m:FindFirstChildWhichIsA("BasePart", true)
+
+	local s = {
+		model = m, hum = hum, root = mroot, alive = true, groundY = groundY,
+		ready = false, busy = false, working = false, deadline = math.huge,
+		maxEnd = os.clock() + CONFIG.MAX_LIFETIME, history = {},
+	}
+	session = s
+	makeBubble(s)
+
+	-- мультяшный голубой "пуф"
+	local bcf = m:GetBoundingBox()
+	cartoonPoof(bcf.Position, 1.3, Vector3.new(bcf.Position.X, groundY, bcf.Position.Z), "ПУФ!")
+
+	task.spawn(function()
+		-- Мисикс "выпрыгивает" из облака: маленький -> чуть больше -> нормальный
+		pcall(setScale, s, 0.1)
+		for _, v in ipairs(visuals) do
+			if v.t < 1 and v.inst.Parent then v.inst.Transparency = v.t end
+		end
+		pcall(tweenScale, s, 0.1, 1, 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+		if s.alive then pcall(setScale, s, 1) end
+		if s.alive and hum then
+			for _, d in ipairs(m:GetDescendants()) do
+				if d:IsA("BasePart") then d.Anchored = false end
+			end
+		end
+		say(s, "Я Mr. Meeseeks! Смотри на меня! Чем могу помочь?", 0)
+		if not s.alive then return end
+		s.ready = true
+		s.deadline = os.clock() + CONFIG.IDLE_TIME
+	end)
+
+	-- таймер молчания + взгляд на игрока
+	local lastFace = 0
+	s.conn = RunService.Heartbeat:Connect(function()
+		if not s.alive then return end
+		local now = os.clock()
+		if s.ready and not s.working then
+			if now >= s.deadline then
+				dismiss(s) -- молчал 45 сек: исчезает голубым облаком
+				return
+			end
+			if now >= s.maxEnd then
+				s.working = true
+				task.spawn(function()
+					say(s, "Ой, моё время вышло! Было круто! Пока!", 0.8)
+					dismiss(s)
+				end)
+				return
+			end
+			if now - lastFace > 0.2 then
+				lastFace = now
+				local r = playerRoot()
+				if r then faceTo(s, r.Position) end
+			end
+		end
+	end)
+end
+
+-- ================= АНИМАЦИЯ НАЖАТИЯ =================
+-- Правая рука держит коробку, а ЛЕВАЯ (другая) рука поднимается и тапает по кнопке.
+local function getShoulders(char)
+	local hum = getHum(char)
+	if hum and hum.RigType == Enum.HumanoidRigType.R15 then
+		local r = char:FindFirstChild("RightUpperArm")
+		local l = char:FindFirstChild("LeftUpperArm")
+		return r and r:FindFirstChild("RightShoulder"), l and l:FindFirstChild("LeftShoulder"), "R15"
+	end
+	local torso = char:FindFirstChild("Torso")
+	return torso and torso:FindFirstChild("Right Shoulder"), torso and torso:FindFirstChild("Left Shoulder"), "R6"
+end
+
+local function playPressAnim(char, t, onPress)
+	local shR, shL, rig = getShoulders(char)
+	local baseR = shR and shR.C0
+	local baseL = shL and shL.C0
+	activeShoulders = {}
+	if shR then activeShoulders[#activeShoulders + 1] = { sh = shR, base = baseR } end
+	if shL then activeShoulders[#activeShoulders + 1] = { sh = shL, base = baseL } end
+
+	local handle = t and t:FindFirstChild("Handle")
+	local light = handle and mk("PointLight", { Color = BLUE, Brightness = 0, Range = 12 }, handle)
+
+	-- левая рука: вперёд-вверх (pitch) и внутрь к коробке (yaw)
+	local function leftPose(yawDeg, pitchDeg)
+		local yaw, pitch = math.rad(yawDeg), math.rad(pitchDeg)
+		if rig == "R15" then
+			return baseL * CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0)
+		end
+		return baseL * CFrame.Angles(0, yaw, 0) * CFrame.Angles(0, 0, -pitch)
+	end
+	-- правая рука с коробкой чуть сдвигается к центру
+	local function rightPose(yawDeg)
+		return baseR * CFrame.Angles(0, math.rad(yawDeg), 0)
+	end
+	local function go(time, style, dir, cfL, cfR)
+		local info = TweenInfo.new(time, style, dir)
+		if shL and cfL then TweenService:Create(shL, info, { C0 = cfL }):Play() end
+		if shR and cfR then TweenService:Create(shR, info, { C0 = cfR }):Play() end
+		task.wait(time + 0.02)
+	end
+	local function flash(b)
+		if light then
+			light.Brightness = b
+			TweenService:Create(light, TweenInfo.new(0.35), { Brightness = 0 }):Play()
+		end
+	end
+
+	local ok, err = pcall(function()
+		local Q, OUT, IN = Enum.EasingStyle.Quad, Enum.EasingDirection.Out, Enum.EasingDirection.In
+		if shL then
+			go(0.30, Q, OUT, leftPose(-35, 112), shR and rightPose(22)) -- другая рука поднимается над коробкой
+			go(0.08, Q, IN, leftPose(-35, 86))                          -- тап 1
+			flash(3)
+			go(0.09, Q, OUT, leftPose(-35, 108))
+			go(0.08, Q, IN, leftPose(-35, 86))                          -- тап 2: кнопка нажата
+		else
+			task.wait(0.55)
+		end
+		playSound(CONFIG.BOX_SOUND, handle)
+		flash(7)
+		onPress()
+		task.wait(0.12)
+		if shL then
+			go(0.12, Q, OUT, leftPose(-35, 105))
+			go(0.32, Q, OUT, baseL, baseR)                              -- руки возвращаются
+		end
+	end)
+	if not ok then warn("[Meeseeks] анимация: " .. tostring(err)) end
+
+	-- обе руки ВСЕГДА возвращаются на место
+	for _, a in ipairs(activeShoulders) do
+		if a.sh.Parent then a.sh.C0 = a.base end
+	end
+	activeShoulders = {}
+	if light then light:Destroy() end
+end
+
+onBoxUse = function(t)
+	if animating or session or os.clock() < cooldownEnd then return end
+	local char = lp.Character
+	local hum, root = getHum(char), getRoot(char)
+	if not (char and hum and root) or hum.Health <= 0 then return end
+	animating = true
+	local ok, err = pcall(playPressAnim, char, t, function()
+		spawnMeeseeks(char)
+	end)
+	if not ok then warn("[Meeseeks] " .. tostring(err)) end
+	animating = false
+	startCooldown(CONFIG.COOLDOWN) -- перезарядка после нажатия
+end
+
+-- ================= ИНТЕРФЕЙС =================
+local function buildGui()
+	gui = mk("ScreenGui", {
+		Name = "MeeseeksBoxGui", ResetOnSpawn = false, DisplayOrder = 50,
+		IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, lp:WaitForChild("PlayerGui"))
+
+	-- полоска перезарядки
+	local cd = mk("Frame", {
+		AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -110),
+		Size = UDim2.fromOffset(240, 36), BackgroundColor3 = Color3.fromRGB(18, 28, 48),
+		BorderSizePixel = 0, Visible = false,
+	}, gui)
+	mk("UICorner", { CornerRadius = UDim.new(0, 10) }, cd)
+	mk("UIStroke", { Color = BLUE, Thickness = 2 }, cd)
+	local cdFill = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(60, 190, 120), BorderSizePixel = 0 }, cd)
+	mk("UICorner", { CornerRadius = UDim.new(0, 10) }, cdFill)
+	local cdText = mk("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
+		TextSize = 16, TextColor3 = Color3.new(1, 1, 1), Text = "", ZIndex = 2,
+	}, cd)
+
+	-- панель разговора
+	local panel = mk("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 16),
+		Size = UDim2.fromOffset(360, 180), BackgroundColor3 = Color3.fromRGB(14, 24, 44),
+		BorderSizePixel = 0, Visible = false,
+	}, gui)
+	mk("UICorner", { CornerRadius = UDim.new(0, 14) }, panel)
+	mk("UIStroke", { Color = BLUE, Thickness = 2 }, panel)
+	mk("TextLabel", {
+		Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 0, 22), BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold, TextSize = 17, TextColor3 = Color3.fromRGB(143, 220, 255),
+		TextXAlignment = Enum.TextXAlignment.Left, Text = "Mr. Meeseeks слушает",
+	}, panel)
+	local timerBg = mk("Frame", {
+		Position = UDim2.fromOffset(12, 34), Size = UDim2.new(1, -24, 0, 8),
+		BackgroundColor3 = Color3.fromRGB(30, 48, 78), BorderSizePixel = 0,
+	}, panel)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, timerBg)
+	local timerFill = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, timerBg)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, timerFill)
+	local timerText = mk("TextLabel", {
+		Position = UDim2.fromOffset(12, 45), Size = UDim2.new(1, -24, 0, 16), BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = Color3.fromRGB(190, 215, 235),
+		TextXAlignment = Enum.TextXAlignment.Left, Text = "",
+	}, panel)
+
+	local box = mk("TextBox", {
+		Position = UDim2.fromOffset(12, 68), Size = UDim2.new(1, -100, 0, 34),
+		BackgroundColor3 = Color3.fromRGB(10, 27, 48), TextColor3 = Color3.new(1, 1, 1),
+		PlaceholderText = "Вопрос, игра или задание...", PlaceholderColor3 = Color3.fromRGB(120, 150, 175),
+		Font = Enum.Font.Gotham, TextSize = 15, ClearTextOnFocus = false, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0,
+	}, panel)
+	mk("UICorner", { CornerRadius = UDim.new(0, 8) }, box)
+	mk("UIPadding", { PaddingLeft = UDim.new(0, 10) }, box)
+	local send = mk("TextButton", {
+		Position = UDim2.new(1, -82, 0, 68), Size = UDim2.fromOffset(70, 34),
+		BackgroundColor3 = Color3.fromRGB(47, 149, 224), TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold, TextSize = 14, Text = "Сказать", BorderSizePixel = 0, AutoButtonColor = true,
+	}, panel)
+	mk("UICorner", { CornerRadius = UDim.new(0, 8) }, send)
+
+	local function submit()
+		local txt = box.Text
+		box.Text = ""
+		handleCommand(txt)
+	end
+	track(box.FocusLost:Connect(function(enter)
+		if enter then submit() end
+	end))
+	track(send.Activated:Connect(submit))
+
+	-- быстрые фразы
+	local chipHolder = mk("Frame", {
+		Position = UDim2.fromOffset(12, 112), Size = UDim2.new(1, -24, 0, 58), BackgroundTransparency = 1,
+	}, panel)
+	mk("UIGridLayout", {
+		CellSize = UDim2.new(0.5, -4, 0, 25), CellPadding = UDim2.fromOffset(8, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, chipHolder)
+	local chips = {
+		{ "Привет! Ты кто?", "привет! ты кто?" }, { "Давай поиграем", "давай сыграем в угадай число" },
+		{ "Станцуй", "подойди ко мне и станцуй" }, { "Шутка", "расскажи смешную шутку" },
+	}
+	for i, c in ipairs(chips) do
+		local b = mk("TextButton", {
+			LayoutOrder = i, BackgroundColor3 = Color3.fromRGB(28, 60, 96), TextColor3 = Color3.fromRGB(205, 238, 255),
+			Font = Enum.Font.GothamMedium, TextSize = 13, Text = c[1], BorderSizePixel = 0,
+		}, chipHolder)
+		mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+		track(b.Activated:Connect(function() handleCommand(c[2]) end))
+	end
+
+	-- обновление HUD каждый кадр
+	track(RunService.RenderStepped:Connect(function()
+		local now = os.clock()
+		local remain = cooldownEnd - now
+		local s = session
+		local active = s ~= nil and s.alive
+		local equipped = tool ~= nil and tool.Parent == lp.Character
+
+		cd.Visible = animating or remain > 0 or active or equipped
+		if animating then
+			cdText.Text = "Нажимаю на коробку..."
+			cdFill.Size = UDim2.fromScale(0, 1)
+		elseif remain > 0 then
+			cdText.Text = string.format("Перезарядка: %.1f с", remain)
+			cdFill.Size = UDim2.fromScale(math.clamp(1 - remain / cooldownLen, 0, 1), 1)
+			cdFill.BackgroundColor3 = Color3.fromRGB(230, 140, 40)
+		elseif active then
+			cdText.Text = "Мисикс уже здесь"
+			cdFill.Size = UDim2.fromScale(1, 1)
+			cdFill.BackgroundColor3 = Color3.fromRGB(47, 149, 224)
+		else
+			cdText.Text = "Коробка готова"
+			cdFill.Size = UDim2.fromScale(1, 1)
+			cdFill.BackgroundColor3 = Color3.fromRGB(60, 190, 120)
+		end
+
+		panel.Visible = active
+		if active then
+			if s.working then
+				timerText.Text = s.status or "Выполняю задание..."
+				timerFill.Size = UDim2.fromScale(1, 1)
+			elseif not s.ready then
+				timerText.Text = "Мисикс появляется..."
+				timerFill.Size = UDim2.fromScale(1, 1)
+			else
+				local left = math.max(0, s.deadline - now)
+				timerText.Text = string.format("Исчезнет через %d с, если ничего не скажешь", math.ceil(left))
+				timerFill.Size = UDim2.fromScale(math.clamp(left / CONFIG.IDLE_TIME, 0, 1), 1)
+			end
+		end
+	end))
+end
+
+-- ================= ОЧИСТКА =================
+local function cleanup()
+	for _, c in ipairs(conns) do
+		pcall(function() c:Disconnect() end)
+	end
+	conns = {}
+	if session then
+		pcall(function()
+			session.alive = false
+			if session.conn then session.conn:Disconnect() end
+			session.model:Destroy()
+		end)
+		session = nil
+	end
+	for _, a in ipairs(activeShoulders) do
+		if a.sh.Parent then a.sh.C0 = a.base end
+	end
+	activeShoulders = {}
+	if gui then gui:Destroy() end
+	if tool and ownTool then pcall(function() tool:Destroy() end) end
+end
+env.__MeeseeksBox = { cleanup = cleanup }
+
+-- ================= ЗАПУСК =================
+buildGui()
+task.spawn(loadMeeseeksTemplate) -- заранее подгружаем Мисикса
+
+-- говорить можно и в обычный чат
+track(lp.Chatted:Connect(function(msg)
+	if string.sub(msg, 1, 1) == "/" then return end
+	if session and session.alive and session.ready then
+		handleCommand(msg)
+	end
+end))
+
+local function onCharacter(char)
+	local hum = char:WaitForChild("Humanoid", 10)
+	if hum then
+		track(hum.Died:Connect(function()
+			if session then dismiss(session, true) end
+		end))
+	end
+	task.wait(1)
+	giveTool()
+end
+track(lp.CharacterAdded:Connect(onCharacter))
+if lp.Character then
+	task.spawn(onCharacter, lp.Character)
+end
+
+if CONFIG.AI_ENABLED and not httpRequest then
+	warn("[Meeseeks] Эксплойт не поддерживает HTTP-запросы (request): ИИ отключён, работают простые команды.")
+end
+print("[Meeseeks] Готово! Возьми коробку из рюкзака и тапни.")
