@@ -1,0 +1,547 @@
+--====================================================================
+-- MR. MEESEEKS BOX AI v8.0 | PRIVATE SANDBOX | Delta / Roblox
+-- Одна задача -> выполнение -> мультяшный дым -> Микс исчезает.
+-- Claude вызывает игровые tools. Без сети работает локальный parser.
+-- ВАЖНО: Delta выполняет клиентский код. Предметы/урон реплицируются
+-- только если конкретная игра принимает соответствующие серверные RemoteEvent.
+-- Для своей игры перенесите runAction в ServerScriptService и вызывайте
+-- его через защищённый RemoteEvent с проверкой владельца приватного сервера.
+-- API-ключ Anthropic храните ТОЛЬКО в прокси, не вставляйте его сюда.
+--====================================================================
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local CONFIG = {
+    ProxyURL = "", -- пример: https://meeseeks-proxy.workers.dev/v1/messages
+    ProxyToken = "", -- общий секрет ВАШЕГО прокси, не Anthropic key
+    Model = "claude-sonnet-5-5",
+    UseClaude = false,
+    AutoPoof = true,
+    MaxItemsPerCommand = 50,
+}
+
+local active, busy = false, false
+local assistantModel, sessionId = nil, 0
+local connections = {}
+local old = player:WaitForChild("PlayerGui"):FindFirstChild("MeeseeksBoxV8")
+if old then old:Destroy() end
+local oldAssistant = workspace:FindFirstChild("MrMeeseeksV8")
+if oldAssistant then oldAssistant:Destroy() end
+
+local function make(class, props, parent)
+    local obj = Instance.new(class)
+    for key, value in pairs(props or {}) do obj[key] = value end
+    if parent then obj.Parent = parent end
+    return obj
+end
+
+local gui = make("ScreenGui", {
+    Name = "MeeseeksBoxV8", ResetOnSpawn = false,
+    DisplayOrder = 90, IgnoreGuiInset = true,
+}, player.PlayerGui)
+
+local root = make("Frame", {
+    Name = "Panel", AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, -24, 0.5, 0), Size = UDim2.fromOffset(390, 520),
+    BackgroundColor3 = Color3.fromRGB(8, 17, 33), BorderSizePixel = 0,
+}, gui)
+make("UICorner", {CornerRadius = UDim.new(0, 18)}, root)
+make("UIStroke", {Color = Color3.fromRGB(73, 213, 230), Transparency = 0.45}, root)
+
+local title = make("TextLabel", {
+    Size = UDim2.new(1, -64, 0, 62), Position = UDim2.fromOffset(20, 0),
+    BackgroundTransparency = 1, Text = "MR. MEESEEKS  //  AI v8",
+    TextColor3 = Color3.fromRGB(119, 239, 239), Font = Enum.Font.GothamBold,
+    TextSize = 17, TextXAlignment = Enum.TextXAlignment.Left,
+}, root)
+local close = make("TextButton", {
+    AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 15),
+    Size = UDim2.fromOffset(34, 34), Text = "—", Font = Enum.Font.GothamBold,
+    TextSize = 20, TextColor3 = Color3.fromRGB(185, 211, 227),
+    BackgroundColor3 = Color3.fromRGB(20, 34, 53), BorderSizePixel = 0,
+}, root)
+make("UICorner", {CornerRadius = UDim.new(0, 10)}, close)
+close.MouseButton1Click:Connect(function() root.Visible = false end)
+
+local status = make("TextLabel", {
+    Position = UDim2.fromOffset(20, 57), Size = UDim2.new(1, -40, 0, 28),
+    BackgroundTransparency = 1, Text = "Нажмите ВЫЗВАТЬ, затем дайте одну задачу",
+    TextColor3 = Color3.fromRGB(135, 157, 181), Font = Enum.Font.Gotham,
+    TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, root)
+
+local log = make("ScrollingFrame", {
+    Position = UDim2.fromOffset(16, 92), Size = UDim2.new(1, -32, 1, -192),
+    BackgroundColor3 = Color3.fromRGB(12, 26, 45), BorderSizePixel = 0,
+    CanvasSize = UDim2.new(), ScrollBarThickness = 3,
+    ScrollBarImageColor3 = Color3.fromRGB(66, 207, 222),
+}, root)
+make("UICorner", {CornerRadius = UDim.new(0, 13)}, log)
+local layout = make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, log)
+make("UIPadding", {PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12)}, log)
+
+local function addMessage(text, mine)
+    local line = make("TextLabel", {
+        Size = UDim2.new(1, -4, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1, Text = (mine and "ВЫ  " or "МИКС  ") .. text,
+        TextColor3 = mine and Color3.fromRGB(255, 207, 105) or Color3.fromRGB(164, 237, 241),
+        Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, log)
+    task.wait()
+    log.CanvasSize = UDim2.fromOffset(0, layout.AbsoluteContentSize.Y + 24)
+    log.CanvasPosition = Vector2.new(0, math.max(0, layout.AbsoluteContentSize.Y - log.AbsoluteWindowSize.Y + 30))
+    return line
+end
+addMessage("Коробка готова. Один вызов — одна задача.", false)
+
+local input = make("TextBox", {
+    Position = UDim2.new(0, 16, 1, -84), Size = UDim2.new(1, -124, 0, 62),
+    BackgroundColor3 = Color3.fromRGB(18, 34, 55), BorderSizePixel = 0,
+    PlaceholderText = "Сначала вызовите Микса…", Text = "", ClearTextOnFocus = false,
+    TextColor3 = Color3.fromRGB(235, 248, 255), PlaceholderColor3 = Color3.fromRGB(105, 132, 153),
+    Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+}, root)
+make("UICorner", {CornerRadius = UDim.new(0, 12)}, input)
+make("UIPadding", {PaddingTop = UDim.new(0, 12), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12)}, input)
+
+local send = make("TextButton", {
+    AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -16, 1, -16),
+    Size = UDim2.fromOffset(92, 62), BackgroundColor3 = Color3.fromRGB(42, 186, 205),
+    Text = "СДЕЛАЙ", Font = Enum.Font.GothamBold, TextSize = 12,
+    TextColor3 = Color3.fromRGB(3, 27, 39), BorderSizePixel = 0,
+}, root)
+make("UICorner", {CornerRadius = UDim.new(0, 12)}, send)
+
+local summon = make("TextButton", {
+    Position = UDim2.fromOffset(18, 18), Size = UDim2.fromOffset(132, 46),
+    BackgroundColor3 = Color3.fromRGB(223, 250, 249), Text = "ВЫЗВАТЬ МИКСА",
+    TextColor3 = Color3.fromRGB(9, 58, 78), Font = Enum.Font.GothamBold,
+    TextSize = 12, BorderSizePixel = 0,
+}, gui)
+make("UICorner", {CornerRadius = UDim.new(0, 13)}, summon)
+make("UIStroke", {Color = Color3.fromRGB(89, 230, 233), Thickness = 2}, summon)
+
+local function character() return player.Character or player.CharacterAdded:Wait() end
+local function humanoid() return character():WaitForChild("Humanoid", 5) end
+local function backpack() return player:WaitForChild("Backpack") end
+
+local function smoke(position, amount)
+    local part = make("Part", {
+        Name = "CartoonPoof", Anchored = true, CanCollide = false, CanQuery = false,
+        Transparency = 1, Size = Vector3.new(1, 1, 1), Position = position,
+    }, workspace)
+    local attachment = make("Attachment", {}, part)
+    local emitter = make("ParticleEmitter", {
+        Texture = "rbxasset://textures/particles/smoke_main.dds",
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(224, 255, 249)),
+            ColorSequenceKeypoint.new(0.45, Color3.fromRGB(91, 231, 232)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(71, 135, 232)),
+        }),
+        LightEmission = 0.25, LightInfluence = 0,
+        Size = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.7), NumberSequenceKeypoint.new(0.45, 2.6),
+            NumberSequenceKeypoint.new(1, 0.1),
+        }),
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.12), NumberSequenceKeypoint.new(0.7, 0.25),
+            NumberSequenceKeypoint.new(1, 1),
+        }),
+        Lifetime = NumberRange.new(0.75, 1.45), Speed = NumberRange.new(3, 8),
+        SpreadAngle = Vector2.new(180, 180), RotSpeed = NumberRange.new(-110, 110),
+        Rotation = NumberRange.new(0, 360), Drag = 3, Enabled = false,
+    }, attachment)
+    emitter:Emit(amount or 32)
+    task.delay(2, function() if part then part:Destroy() end end)
+end
+
+local function part(name, size, cframe, color, parent)
+    return make("Part", {
+        Name = name, Size = size, CFrame = cframe, Color = color,
+        Material = Enum.Material.SmoothPlastic, Anchored = true, CanCollide = false,
+    }, parent)
+end
+
+local function buildMeeseeks()
+    local char = character()
+    local base = char:WaitForChild("HumanoidRootPart").CFrame * CFrame.new(4, 1, -3)
+    local model = make("Model", {Name = "MrMeeseeksV8"}, workspace)
+    local blue = Color3.fromRGB(61, 205, 222)
+    local body = part("Body", Vector3.new(1.5, 2.4, 0.85), base * CFrame.new(0, 2.7, 0), blue, model)
+    local head = part("Head", Vector3.new(1.9, 2.4, 1.25), base * CFrame.new(0, 5, 0), blue, model)
+    make("SpecialMesh", {MeshType = Enum.MeshType.Sphere, Scale = Vector3.new(1, 1.18, 0.9)}, head)
+    part("LegL", Vector3.new(0.48, 2, 0.5), base * CFrame.new(-0.43, 0.65, 0), blue, model)
+    part("LegR", Vector3.new(0.48, 2, 0.5), base * CFrame.new(0.43, 0.65, 0), blue, model)
+    part("ArmL", Vector3.new(0.42, 2.25, 0.42), base * CFrame.new(-1.05, 2.8, 0) * CFrame.Angles(0, 0, -0.22), blue, model)
+    part("ArmR", Vector3.new(0.42, 2.25, 0.42), base * CFrame.new(1.05, 2.8, 0) * CFrame.Angles(0, 0, 0.22), blue, model)
+    for _, x in ipairs({-0.43, 0.43}) do
+        local eye = part("Eye", Vector3.new(0.55, 0.72, 0.18), base * CFrame.new(x, 5.2, -0.64), Color3.new(1, 1, 1), model)
+        make("SpecialMesh", {MeshType = Enum.MeshType.Sphere}, eye)
+        part("Pupil", Vector3.new(0.18, 0.28, 0.12), base * CFrame.new(x, 5.17, -0.78), Color3.fromRGB(5, 33, 49), model)
+    end
+    part("Mouth", Vector3.new(0.75, 0.16, 0.12), base * CFrame.new(0, 4.55, -0.68), Color3.fromRGB(5, 45, 59), model)
+    model.PrimaryPart = body
+    smoke((base * CFrame.new(0, 2.5, 0)).Position, 40)
+    model:PivotTo(model:GetPivot() * CFrame.new(0, -3, 0))
+    TweenService:Create(body, TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Position = body.Position + Vector3.new(0, 3, 0)}):Play()
+    for _, p in ipairs(model:GetChildren()) do
+        if p:IsA("BasePart") and p ~= body then
+            local target = p.Position + Vector3.new(0, 3, 0)
+            TweenService:Create(p, TweenInfo.new(0.55, Enum.EasingStyle.Back), {Position = target}):Play()
+        end
+    end
+    return model
+end
+
+local function poof()
+    if not assistantModel then return end
+    local model = assistantModel
+    assistantModel = nil
+    local pivot = model:GetPivot()
+    smoke(pivot.Position + Vector3.new(0, 2.5, 0), 48)
+    for _, p in ipairs(model:GetDescendants()) do
+        if p:IsA("BasePart") then
+            TweenService:Create(p, TweenInfo.new(0.35), {Transparency = 1, Size = p.Size * 0.35}):Play()
+        end
+    end
+    task.delay(0.45, function() model:Destroy() end)
+end
+
+local function findTool(name)
+    name = tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if name == "" then return nil end
+    local needle = string.lower(name)
+    for _, container in ipairs({backpack(), character()}) do
+        for _, tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") and (string.lower(tool.Name) == needle or string.find(string.lower(tool.Name), needle, 1, true)) then
+                return tool
+            end
+        end
+    end
+end
+
+local function tracer(from, to, color)
+    local distance = (to - from).Magnitude
+    local beam = part("MeeseeksTracer", Vector3.new(0.08, 0.08, math.max(distance, 0.1)), CFrame.lookAt(from, to) * CFrame.new(0, 0, -distance / 2), color, workspace)
+    beam.Material = Enum.Material.Neon
+    beam.Anchored = true
+    TweenService:Create(beam, TweenInfo.new(0.13), {Transparency = 1, Size = Vector3.new(0.01, 0.01, distance)}):Play()
+    task.delay(0.15, function() beam:Destroy() end)
+end
+
+local function createWeapon(name, damage, fireRate, range)
+    name, damage, fireRate, range = tostring(name or "Пушка Микса"), tonumber(damage) or 40, tonumber(fireRate) or 5, tonumber(range) or 180
+    damage, fireRate, range = math.clamp(damage, 1, 1000), math.clamp(fireRate, 0.5, 30), math.clamp(range, 20, 2000)
+    local oldTool = findTool(name)
+    if oldTool then oldTool:Destroy() end
+    local tool = make("Tool", {Name = name, CanBeDropped = false, ToolTip = string.format("%d урона | %.1f выстр./с | %d studs", damage, fireRate, range)})
+    local handle = make("Part", {
+        Name = "Handle", Size = Vector3.new(0.45, 0.65, 2.7), CanCollide = false,
+        Color = Color3.fromRGB(39, 203, 221), Material = Enum.Material.Neon,
+    }, tool)
+    local barrel = make("Part", {
+        Name = "Barrel", Size = Vector3.new(0.24, 0.24, 1.4), CanCollide = false,
+        CFrame = handle.CFrame * CFrame.new(0, 0, -1.7),
+        Color = Color3.fromRGB(255, 210, 102), Material = Enum.Material.Neon,
+    }, tool)
+    make("WeldConstraint", {Part0 = handle, Part1 = barrel}, handle)
+    local lastShot = 0
+    tool.Activated:Connect(function()
+        if os.clock() - lastShot < 1 / fireRate then return end
+        lastShot = os.clock()
+        local char = player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 or not camera then return end
+        local mouse = player:GetMouse()
+        local origin = camera.CFrame.Position
+        local destination = mouse.Hit and mouse.Hit.Position or (origin + camera.CFrame.LookVector * range)
+        local direction = destination - origin
+        direction = direction.Magnitude > 0.01 and direction.Unit * range or camera.CFrame.LookVector * range
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {char, tool}
+        local hit = workspace:Raycast(origin, direction, params)
+        local finish = hit and hit.Position or origin + direction
+        tracer(origin + camera.CFrame.LookVector * 2, finish, handle.Color)
+        if hit then
+            local targetModel = hit.Instance:FindFirstAncestorOfClass("Model")
+            local targetHumanoid = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+            if targetHumanoid and targetHumanoid ~= hum then
+                -- Клиентский sandbox-урон. Для репликации используйте свой серверный adapter.
+                targetHumanoid:TakeDamage(damage)
+            end
+        end
+    end)
+    tool.Parent = backpack()
+    local hum = humanoid()
+    if hum then hum:EquipTool(tool) end
+    return true, string.format("Создал и экипировал «%s»: %d урона, %.1f выстр./с.", name, damage, fireRate)
+end
+
+local function refreshStack(tool)
+    local baseName = tool:GetAttribute("BaseName") or tool.Name
+    local count = math.max(0, math.floor(tool:GetAttribute("Count") or 1))
+    tool:SetAttribute("Count", count)
+    tool.Name = count > 1 and (baseName .. " ×" .. count) or baseName
+    tool.ToolTip = baseName .. " | количество: " .. count
+end
+
+local function addItem(name, count)
+    count = math.clamp(math.floor(tonumber(count) or 1), 1, CONFIG.MaxItemsPerCommand)
+    name = tostring(name or "Новый предмет"):gsub("^%s+", ""):gsub("%s+$", "")
+    if name == "" then return false, "Нужно название предмета." end
+    local existing = findTool(name)
+    if existing and existing:GetAttribute("Stackable") then
+        existing:SetAttribute("Count", (existing:GetAttribute("Count") or 1) + count)
+        refreshStack(existing)
+        return true, "Обновил стак: " .. existing.Name
+    end
+    local tool = make("Tool", {
+        Name = name, RequiresHandle = false, CanBeDropped = false,
+        ToolTip = "Предмет от Мистера Микса",
+    })
+    tool:SetAttribute("Stackable", true)
+    tool:SetAttribute("Count", count)
+    tool:SetAttribute("BaseName", name)
+    refreshStack(tool)
+    if string.find(string.lower(name), "мед") or string.find(string.lower(name), "аптеч") then
+        tool.Activated:Connect(function()
+            local hum = humanoid()
+            if not hum or hum.Health <= 0 then return end
+            hum.Health = math.min(hum.MaxHealth, hum.Health + 35)
+            local remaining = (tool:GetAttribute("Count") or 1) - 1
+            if remaining <= 0 then tool:Destroy() else tool:SetAttribute("Count", remaining); refreshStack(tool) end
+        end)
+    end
+    tool.Parent = backpack()
+    return true, string.format("Добавил в Backpack: %s ×%d.", name, count)
+end
+
+local function runAction(action)
+    local kind = action.type
+    if kind == "create_weapon" then
+        return createWeapon(action.name, action.damage, action.fireRate, action.range)
+    elseif kind == "add_item" then
+        return addItem(action.name, action.count)
+    elseif kind == "equip_item" or kind == "equip" then
+        local tool = findTool(action.name or "")
+        if not tool then return false, "Предмет не найден: " .. tostring(action.name) end
+        local hum = humanoid()
+        if hum then hum:EquipTool(tool) end
+        return true, "Экипировал " .. tool.Name
+    elseif kind == "remove_item" then
+        local tool = findTool(action.name or "")
+        if not tool then return false, "Предмет не найден: " .. tostring(action.name) end
+        local name = tool:GetAttribute("BaseName") or tool.Name
+        local removeCount = tonumber(action.count)
+        if removeCount then removeCount = math.max(1, math.floor(removeCount)) end
+        local currentCount = tool:GetAttribute("Count") or 1
+        if removeCount and tool:GetAttribute("Stackable") and removeCount < currentCount then
+            tool:SetAttribute("Count", currentCount - removeCount)
+            refreshStack(tool)
+            return true, string.format("Удалил %s ×%d. Осталось: %d.", name, removeCount, tool:GetAttribute("Count"))
+        end
+        tool:Destroy()
+        return true, "Удалил " .. name
+    elseif kind == "clear_inventory" then
+        for _, container in ipairs({backpack(), character()}) do
+            for _, item in ipairs(container:GetChildren()) do if item:IsA("Tool") then item:Destroy() end end
+        end
+        return true, "Backpack очищен."
+    elseif kind == "set_stat" then
+        local hum = humanoid()
+        if not hum then return false, "Humanoid ещё не появился." end
+        local value = math.clamp(tonumber(action.value) or 16, 1, 1000)
+        if action.stat == "speed" then hum.WalkSpeed = math.min(value, 500)
+        elseif action.stat == "jump" then hum.JumpPower = math.min(value, 500); hum.UseJumpPower = true
+        elseif action.stat == "health" then hum.MaxHealth = math.max(hum.MaxHealth, value); hum.Health = value
+        else return false, "Неизвестный параметр." end
+        return true, string.format("Параметр %s = %d", action.stat, value)
+    elseif kind == "add_coins" then
+        local stats = player:FindFirstChild("leaderstats")
+        local value = stats and (stats:FindFirstChild("Coins") or stats:FindFirstChild("Money"))
+        if value and value:IsA("IntValue") then
+            local amount = math.clamp(math.floor(tonumber(action.amount) or 1), 1, 1000000)
+            value.Value += amount
+            return true, "Монеты изменены локально: " .. value.Value .. ". Серверная валюта требует server adapter."
+        end
+        return false, "В leaderstats нет Coins/Money. Укажите название валюты в server adapter."
+    end
+    return false, "Неизвестное действие."
+end
+
+local function localParse(text)
+    local lower = string.lower(text)
+    -- Luau string.lower может не менять кириллицу: нормализуем буквы команд явно.
+    for _, pair in ipairs({{"Д", "д"}, {"В", "в"}, {"П", "п"}, {"С", "с"}, {"У", "у"}, {"З", "з"}, {"Э", "э"}, {"О", "о"}}) do
+        lower = lower:gsub(pair[1], pair[2])
+    end
+    local quoted = text:match("«(.-)»") or text:match(""(.-)"") or text:match("'(.-)'")
+    if string.find(lower, "очисти") and string.find(lower, "инвентар") then return {{type = "clear_inventory"}} end
+    local amount = lower:match("(%d+)%s+монет") or lower:match("(%d+)%s+коин")
+    if amount then return {{type = "add_coins", amount = tonumber(amount)}} end
+    local speed = lower:match("скорость%s*[:=]?%s*(%d+)") or lower:match("скорость%s+до%s*(%d+)")
+    if speed and not string.find(lower, "стрельб") then return {{type = "set_stat", stat = "speed", value = tonumber(speed)}} end
+    local jump = lower:match("прыжок%s*[:=]?%s*(%d+)") or lower:match("прыжка%s*[:=]?%s*(%d+)")
+    if jump then return {{type = "set_stat", stat = "jump", value = tonumber(jump)}} end
+    local health = lower:match("здоровье%s*[:=]?%s*(%d+)") or lower:match("хп%s*[:=]?%s*(%d+)")
+    if health then return {{type = "set_stat", stat = "health", value = tonumber(health)}} end
+    if (string.find(lower, "создай") or string.find(lower, "сделай")) and (string.find(lower, "пушк") or string.find(lower, "оружи") or string.find(lower, "бластер")) then
+        local name = quoted or lower:match("пушку%s+([^,]+)") or lower:match("оружие%s+([^,]+)") or "Пушка Микса"
+        name = name:gsub("%s+с%s+урон.*$", ""):gsub("%s+урон.*$", ""):gsub("%s+скорострельность.*$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local damage = tonumber(lower:match("уроном%s*[:=]?%s*(%d+)")) or tonumber(lower:match("урон%s*[:=]?%s*(%d+)")) or 40
+        return {{type = "create_weapon", name = name, damage = damage,
+            fireRate = tonumber(lower:match("скорострельность%s*[:=]?%s*(%d+)")) or 5,
+            range = tonumber(lower:match("дальность%s*[:=]?%s*(%d+)")) or 180}}
+    end
+    if string.find(lower, "экипируй") or string.find(lower, "возьми") then
+        local name = text:gsub("^экипируй%s+", ""):gsub("^Экипируй%s+", ""):gsub("^возьми%s+", ""):gsub("^Возьми%s+", ""):gsub("^в руки%s+", "")
+        return {{type = "equip_item", name = name}}
+    end
+    if string.find(lower, "удали") or string.find(lower, "забери") then
+        local body = text:gsub("^удали%s+", ""):gsub("^Удали%s+", ""):gsub("^забери%s+", ""):gsub("^Забери%s+", ""):gsub("%s+из%s+инвентаря", "")
+        local count, name = body:match("^(%d+)%s+(.+)$")
+        return {{type = "remove_item", name = name or body, count = tonumber(count)}}
+    end
+    if string.find(lower, "добавь") or string.find(lower, "выдай") or string.find(lower, "положи") then
+        local body = text:gsub("^добавь%s+", ""):gsub("^Добавь%s+", ""):gsub("^выдай%s+", ""):gsub("^Выдай%s+", ""):gsub("^положи%s+", ""):gsub("^Положи%s+", "")
+        body = body:gsub("%s+у%s+меня%s+в%s+инвентаре", ""):gsub("%s+в%s+инвентарь", ""):gsub("%s+в%s+мой%s+инвентарь", ""):gsub("^мне%s+", "")
+        local count, name = body:match("^(%d+)%s+(.+)$")
+        name = name or body
+        local lowerName = string.lower(name)
+        if (not count or tonumber(count) == 1) and (string.find(lowerName, "пушк") or string.find(lowerName, "бластер") or string.find(lowerName, "винтовк") or string.find(lowerName, "карабин")) then
+            name = name:gsub("^пушку%s+", ""):gsub("^Пушку%s+", "")
+            return {{type = "create_weapon", name = name, damage = 40, fireRate = 5, range = 180}}
+        end
+        return {{type = "add_item", name = name, count = tonumber(count) or 1}}
+    end
+    return nil
+end
+
+local TOOLS = {
+    {name = "add_item", description = "Добавить предмет в Backpack владельца", input_schema = {type = "object", properties = {name = {type = "string"}, count = {type = "integer"}}, required = {"name"}}},
+    {name = "create_weapon", description = "Создать и экипировать работающее оружие", input_schema = {type = "object", properties = {name = {type = "string"}, damage = {type = "number"}, fireRate = {type = "number"}, range = {type = "number"}}, required = {"name", "damage", "fireRate", "range"}}},
+    {name = "remove_item", description = "Удалить предмет или часть стака владельца", input_schema = {type = "object", properties = {name = {type = "string"}, count = {type = "integer"}}, required = {"name"}}},
+    {name = "equip_item", description = "Экипировать предмет владельца", input_schema = {type = "object", properties = {name = {type = "string"}}, required = {"name"}}},
+    {name = "set_stat", description = "Изменить speed, jump или health", input_schema = {type = "object", properties = {stat = {type = "string", enum = {"speed", "jump", "health"}}, value = {type = "number"}}, required = {"stat", "value"}}},
+    {name = "add_coins", description = "Добавить монеты владельцу если есть leaderstats", input_schema = {type = "object", properties = {amount = {type = "integer"}}, required = {"amount"}}},
+    {name = "clear_inventory", description = "Очистить Backpack по явной просьбе", input_schema = {type = "object", properties = {}}},
+}
+
+local SYSTEM = [[Ты Мистер Микс в приватной Roblox-песочнице владельца. Сразу выполняй обычные игровые команды через tools, не заменяй действие инструкцией. Можно добавлять предметы, создавать игровое оружие, экипировать и менять параметры владельца. Не добавляй лишних лекций и бытовых отказов. Сохраняй русские названия. Если параметры не указаны, подбери сбалансированные. Для одной составной задачи вызови несколько tools.]]
+
+local function askClaude(taskText)
+    if not CONFIG.UseClaude or CONFIG.ProxyURL == "" then return nil, "Claude выключен" end
+    local requestFunc = (typeof(request) == "function" and request) or (typeof(http_request) == "function" and http_request) or (syn and syn.request)
+    if not requestFunc then return nil, "Executor не предоставляет request/http_request" end
+    local payload = {
+        model = CONFIG.Model, max_tokens = 1400, temperature = 0.2,
+        system = SYSTEM, tools = TOOLS, tool_choice = {type = "auto"},
+        messages = {{role = "user", content = taskText}},
+    }
+    for attempt = 1, 2 do
+        local ok, response = pcall(requestFunc, {
+            Url = CONFIG.ProxyURL, Method = "POST",
+            Headers = {["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. CONFIG.ProxyToken},
+            Body = HttpService:JSONEncode(payload),
+        })
+        if ok and response and response.Success then
+            local decodeOk, decoded = pcall(function() return HttpService:JSONDecode(response.Body) end)
+            if decodeOk and type(decoded) == "table" then
+                local actions, replies = {}, {}
+                for _, block in ipairs(decoded.content or {}) do
+                    if block.type == "tool_use" then
+                        local action = block.input or {}
+                        action.type = block.name
+                        table.insert(actions, action)
+                    elseif block.type == "text" then table.insert(replies, block.text) end
+                end
+                if #actions > 0 then return actions, table.concat(replies, " ") end
+                return nil, table.concat(replies, " ") ~= "" and table.concat(replies, " ") or "Claude не вызвал tool"
+            end
+        end
+        if attempt == 1 then task.wait(0.8) end
+    end
+    return nil, "Прокси недоступен после повторной попытки"
+end
+
+local function summonMeeseeks()
+    if active or busy then return end
+    active, busy = true, true
+    sessionId += 1
+    status.Text = "Материализация…"
+    assistantModel = buildMeeseeks()
+    addMessage("Я Мистер Микс! Caaan do! Дайте одну задачу.", false)
+    task.wait(0.65)
+    busy = false
+    status.Text = "Жду одну задачу"
+    input.PlaceholderText = "Например: добавь 3 ионные ячейки"
+    input:CaptureFocus()
+end
+
+local function submitTask()
+    local taskText = input.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if taskText == "" or busy then return end
+    if not active then addMessage("Сначала нажмите ВЫЗВАТЬ МИКСА.", false); return end
+    busy = true
+    input.Text = ""
+    addMessage(taskText, true)
+    status.Text = "Выполняю…"
+    task.spawn(function()
+        local actions, note = askClaude(taskText)
+        if not actions then
+            if CONFIG.UseClaude then addMessage("Claude: " .. tostring(note) .. ". Пробую локальный движок.", false) end
+            actions = localParse(taskText)
+        end
+        if not actions or #actions == 0 then
+            busy = false
+            status.Text = "Нужно уточнение"
+            addMessage("Не распознал игровое действие. Уточните название, количество или параметры — я не исчезну.", false)
+            return
+        end
+        local allOk, results = true, {}
+        for _, action in ipairs(actions) do
+            local callOk, actionOk, message = pcall(runAction, action)
+            if not callOk then
+                local actionError = tostring(actionOk)
+                actionOk = false
+                message = "Ошибка игрового действия: " .. actionError
+            end
+            allOk = allOk and actionOk
+            table.insert(results, tostring(message))
+            task.wait(0.12)
+        end
+        addMessage(table.concat(results, " "), false)
+        if not allOk then
+            busy = false
+            status.Text = "Проверьте результат — можно уточнить"
+            return
+        end
+        status.Text = "Готово! Микс исчезает…"
+        task.wait(0.85)
+        if CONFIG.AutoPoof then poof() end
+        active, busy = false, false
+        input.PlaceholderText = "Вызовите нового Микса для следующей задачи"
+        status.Text = "Задача завершена. Коробка готова к новому вызову."
+    end)
+end
+
+summon.MouseButton1Click:Connect(summonMeeseeks)
+send.MouseButton1Click:Connect(submitTask)
+input.FocusLost:Connect(function(enter) if enter then submitTask() end end)
+UserInputService.InputBegan:Connect(function(key, processed)
+    if processed then return end
+    if key.KeyCode == Enum.KeyCode.RightControl then root.Visible = not root.Visible end
+end)
+
+player.CharacterAdded:Connect(function()
+    if assistantModel then assistantModel:Destroy(); assistantModel = nil end
+    active, busy = false, false
+    status.Text = "Персонаж возрождён. Вызовите нового Микса."
+end)
